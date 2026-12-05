@@ -54,7 +54,7 @@ install -m 644 "${ROOT}/assets/runtime/scrcpy-server" %{buildroot}/usr/lib/andro
 install -m 644 "${ROOT}/assets/runtime/android-desk-companion.apk" %{buildroot}/usr/lib/android-desk/android-desk-companion.apk
 install -m 644 "${ROOT}/packaging/THIRD_PARTY_LICENSES.txt" %{buildroot}/usr/share/doc/android-desk/THIRD_PARTY_LICENSES.txt
 install -m 644 "${ROOT}/packaging/android-desk.desktop" %{buildroot}/usr/share/applications/android-desk.desktop
-install -m 644 "${ROOT}/packaging/android-desk.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/android-desk.svg"
+install -m 644 "${ROOT}/packaging/android-desk.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/android-desk.svg
 install -m 644 "${ROOT}/assets/android-desk-128.png" %{buildroot}/usr/share/icons/hicolor/128x128/apps/android-desk.png
 install -m 644 "${ROOT}/assets/android-desk-256.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/android-desk.png
 install -m 644 "${ROOT}/assets/android-desk-256.png" %{buildroot}/usr/share/pixmaps/android-desk.png
