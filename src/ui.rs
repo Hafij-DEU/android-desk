@@ -554,6 +554,7 @@ impl AndroidDeskApp {
         let mut new_launch_mode: Option<LaunchMode> = None;
         let mut hide_tabs = false;
         let mut close_tab_id: Option<u64> = None;
+        let mut pop_out_tab: Option<(EmbeddedTabView, WindowPreset)> = None;
         let mut resize_tab: Option<(EmbeddedTabView, WindowPreset)> = None;
 
         let active_tab = self
@@ -564,7 +565,7 @@ impl AndroidDeskApp {
 
         // Explicit non-overlapping left and right rects (mathematically cannot collide)
         let right_w = if active_tab.is_some() {
-            430.0_f32.min(inner.width() * 0.45)
+            515.0_f32.min(inner.width() * 0.50)
         } else {
             154.0
         };
@@ -846,6 +847,29 @@ impl AndroidDeskApp {
                     {
                         resize_tab = Some((tab.clone(), target_fmt));
                     }
+                    if snap.tools.scrcpy_path.is_some()
+                        && ui
+                            .add(segment_pill("Pop Out", false, pal))
+                            .on_hover_text(format!(
+                                "Open {} in its own standalone OS window",
+                                tab.title
+                            ))
+                            .clicked()
+                    {
+                        let current_fmt = if is_portrait {
+                            WindowPreset {
+                                id: "phone".into(),
+                                name: "Phone Portrait".into(),
+                                width: 540,
+                                height: 960,
+                                dpi: 220,
+                                builtin: true,
+                            }
+                        } else {
+                            preset.clone()
+                        };
+                        pop_out_tab = Some((tab.clone(), current_fmt));
+                    }
                 }
             });
         });
@@ -862,6 +886,22 @@ impl AndroidDeskApp {
             let mut cfg = snap.config.clone();
             cfg.dark_mode = !cfg.dark_mode;
             self.save_config(cfg);
+        }
+        if let Some((tab, pop_preset)) = pop_out_tab {
+            if let Some(pkg) = tab.package {
+                backend.send(WorkerCommand::LaunchAppWindow {
+                    serial: tab.serial,
+                    package: pkg,
+                    app_label: tab.title,
+                    preset: pop_preset,
+                });
+            } else {
+                backend.send(WorkerCommand::LaunchVirtualDesktop {
+                    serial: tab.serial,
+                    preset: pop_preset,
+                });
+            }
+            backend.send(WorkerCommand::CloseEmbeddedTab(tab.id));
         }
         if let Some((tab, new_preset)) = resize_tab {
             backend.send(WorkerCommand::ResizeEmbeddedTab {
