@@ -1028,6 +1028,29 @@ fn handle_command(
                 }
             }
         }
+        WorkerCommand::ConnectCompanionMirror { endpoint } => {
+            match em.launch_companion_mirror(
+                &endpoint,
+                format!("Phone ({})", endpoint.trim()),
+                Arc::clone(repaint_ctx),
+            ) {
+                Ok(tab) => {
+                    let mut st = state.lock().unwrap();
+                    st.embedded_tabs = em.snapshot();
+                    st.active_tab_id = Some(tab.id);
+                    st.set_toast(
+                        ToastKind::Success,
+                        format!("Connecting No-Debug Wi-Fi Mirror to {}...", endpoint.trim()),
+                    );
+                }
+                Err(e) => {
+                    state
+                        .lock()
+                        .unwrap()
+                        .set_toast(ToastKind::Error, format!("Mirror connect failed: {e}"));
+                }
+            }
+        }
         WorkerCommand::UpdateConfig(cfg) => {
             let paths_changed = {
                 let mut st = state.lock().unwrap();

@@ -73,6 +73,7 @@ pub struct AndroidDeskApp {
     new_preset_dpi: String,
     adb_override_buf: String,
     scrcpy_override_buf: String,
+    companion_ip_input: String,
     show_logs: bool,
     theme_applied: Option<bool>,
 }
@@ -124,6 +125,7 @@ impl AndroidDeskApp {
             new_preset_dpi: "200".to_string(),
             adb_override_buf: adb_ov,
             scrcpy_override_buf: scrcpy_ov,
+            companion_ip_input: String::new(),
             show_logs: false,
             theme_applied: None,
         }
@@ -1044,7 +1046,7 @@ impl AndroidDeskApp {
 
                         ui.add_space(4.0);
 
-                        ui.add_enabled_ui(ready_dev.is_some(), |ui| {
+                        ui.add_enabled_ui(ready_dev.is_some() || current_active_tab.is_some(), |ui| {
                             let active_tab_ref = current_active_tab
                                 .and_then(|id| snap.embedded_tabs.iter().find(|t| t.id == id));
                             for (kind, tip, action) in [
@@ -1520,10 +1522,12 @@ impl AndroidDeskApp {
             .lock()
             .map(|s| s.clone())
             .unwrap_or(TabStatus::Connecting);
-        let device_ready = snap
-            .selected_device
-            .as_ref()
-            .is_some_and(|d| d.state.is_ready());
+        let is_companion_tab = tab.serial.starts_with("companion:");
+        let device_ready = is_companion_tab
+            || snap
+                .selected_device
+                .as_ref()
+                .is_some_and(|d| d.state.is_ready());
         let stream_dead =
             !device_ready || matches!(status, TabStatus::Closed | TabStatus::Error(_));
 
@@ -1972,75 +1976,140 @@ impl AndroidDeskApp {
 
                         ui.add_space(12.0);
 
-                        // 2. Floating Desktop Quick Search Pills (Google + Perplexity AI)
-                        let pill_fill = if pal.dark {
-                            Color32::from_rgba_unmultiplied(36, 44, 62, 224)
+                        // 2. Authentic Google Search pill (Material You / Pixel style, explicit LTR!)
+                        let g_pill_bg = if pal.dark {
+                            Color32::from_rgba_unmultiplied(32, 33, 36, 242)
                         } else {
-                            Color32::from_rgba_unmultiplied(84, 92, 108, 215)
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 248)
+                        };
+                        let g_pill_stroke = if pal.dark {
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28))
+                        } else {
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(60, 64, 67, 32))
+                        };
+                        let g_text_col = if pal.dark {
+                            Color32::from_rgb(232, 234, 237)
+                        } else {
+                            Color32::from_rgb(32, 33, 36)
+                        };
+                        let g_hint_col = if pal.dark {
+                            Color32::from_rgb(154, 160, 166)
+                        } else {
+                            Color32::from_rgb(95, 99, 104)
                         };
 
-                        // Search Google pill
+                        let icon_textures = &self.icon_textures;
                         Frame::new()
-                            .fill(pill_fill)
-                            .stroke(Stroke::new(
-                                1.0,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                            ))
-                            .corner_radius(CornerRadius::same(22))
+                            .fill(g_pill_bg)
+                            .stroke(g_pill_stroke)
+                            .shadow(Shadow {
+                                offset: [0, 4],
+                                blur: 14,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, if pal.dark { 75 } else { 24 }),
+                            })
+                            .corner_radius(CornerRadius::same(24))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 ui.set_width((col_w - 24.0).max(220.0));
-                                ui.horizontal(|ui| {
-                                    // Colorful Google 'G' circle badge
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                                    // Left: Authentic 4-color Google 'G' (real app icon if cached, else vector 4-color G)
                                     let (gr, _) =
-                                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                                    ui.painter().circle_filled(
-                                        gr.center(),
-                                        11.5,
-                                        Color32::WHITE,
-                                    );
-                                    ui.painter().text(
-                                        gr.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "G",
-                                        egui::FontId::proportional(14.5),
-                                        Color32::from_rgb(66, 133, 244),
-                                    );
-                                    ui.add_space(4.0);
+                                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                    if let Some(tex) =
+                                        icon_textures.get("com.google.android.googlequicksearchbox")
+                                    {
+                                        ui.painter().image(
+                                            tex.id(),
+                                            gr,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        paint_google_g_logo(ui.painter(), gr.center(), 9.5);
+                                    }
+
+                                    // Middle: High-contrast Google Search text input
+                                    let input_w = (col_w - 118.0).max(110.0);
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.google_query)
                                             .frame(Frame::NONE)
-                                            .text_color(Color32::WHITE)
-                                            .desired_width((col_w - 108.0).max(120.0))
+                                            .text_color(g_text_col)
+                                            .desired_width(input_w)
                                             .hint_text(
                                                 RichText::new("Search Google")
-                                                    .color(Color32::from_rgb(198, 206, 222)),
+                                                    .size(13.5)
+                                                    .color(g_hint_col),
                                             ),
                                     );
                                     let submit = resp.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                     let mut trigger_search = submit;
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let (mr, mresp) = ui.allocate_exact_size(
-                                            Vec2::splat(24.0),
-                                            Sense::click(),
-                                        );
-                                        ui.painter().circle_filled(
-                                            mr.center(),
-                                            11.5,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                                        );
-                                        ui.painter().text(
-                                            mr.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "→",
-                                            egui::FontId::proportional(13.0),
-                                            Color32::WHITE,
-                                        );
-                                        if mresp.clicked() {
-                                            trigger_search = true;
+
+                                    // Right: Google 4-color Mic icon + crisp Search magnifying glass button
+                                    let (mic_r, mic_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                    let mc = mic_r.center();
+                                    // Mic capsule (Google Blue)
+                                    ui.painter().rect_filled(
+                                        Rect::from_center_size(
+                                            Pos2::new(mc.x, mc.y - 2.5),
+                                            Vec2::new(5.2, 8.8),
+                                        ),
+                                        CornerRadius::same(3),
+                                        Color32::from_rgb(66, 133, 244),
+                                    );
+                                    // Mic cradle (Google Yellow/Red) & stem (Google Green)
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(mc.x - 4.5, mc.y + 1.5),
+                                            Pos2::new(mc.x + 4.5, mc.y + 1.5),
+                                        ],
+                                        Stroke::new(1.6, Color32::from_rgb(234, 67, 53)),
+                                    );
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(mc.x, mc.y + 2.5),
+                                            Pos2::new(mc.x, mc.y + 6.5),
+                                        ],
+                                        Stroke::new(1.8, Color32::from_rgb(52, 168, 83)),
+                                    );
+                                    if mic_resp.on_hover_text("Open Google on phone").clicked() {
+                                        if let Some(d) = ready_dev {
+                                            self.backend.send(WorkerCommand::SearchGoogleOnPhone {
+                                                serial: d.serial.clone(),
+                                                query: self.google_query.trim().to_string(),
+                                                launch_mode: snap.config.launch_mode,
+                                                preset: preset.clone(),
+                                            });
                                         }
-                                    });
+                                    }
+
+                                    let (sr, sresp) =
+                                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                    let sbg = if sresp.hovered() {
+                                        Color32::from_rgb(51, 117, 232)
+                                    } else {
+                                        Color32::from_rgb(66, 133, 244)
+                                    };
+                                    ui.painter().circle_filled(sr.center(), 11.5, sbg);
+                                    // Crisp vector magnifying glass inside the blue button
+                                    let sc = sr.center() + Vec2::new(-1.0, -1.0);
+                                    ui.painter().circle_stroke(
+                                        sc,
+                                        4.2,
+                                        Stroke::new(1.7, Color32::WHITE),
+                                    );
+                                    ui.painter().line_segment(
+                                        [sc + Vec2::new(3.0, 3.0), sc + Vec2::new(6.2, 6.2)],
+                                        Stroke::new(1.8, Color32::WHITE),
+                                    );
+                                    if sresp.on_hover_text("Search Google on phone").clicked() {
+                                        trigger_search = true;
+                                    }
+
                                     if trigger_search && !self.google_query.trim().is_empty() {
                                         if let Some(d) = ready_dev {
                                             let q = self.google_query.trim().to_string();
@@ -3836,51 +3905,85 @@ impl AndroidDeskApp {
                 }
                 ui.add_space(10.0);
 
-                // Android Companion App direct one-click installer card
-                if let Some(dev) = snap.selected_device.as_ref().filter(|d| d.state.is_ready()) {
-                    Frame::new()
-                        .fill(pal.glass_card)
-                        .stroke(pal.glass_stroke)
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Android Companion App")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(pal.text),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let (badge_txt, badge_col) = if snap.companion_busy {
-                                        ("Working...", pal.warn)
-                                    } else if snap.companion_installed == Some(true) {
-                                        ("Installed", pal.ok)
-                                    } else {
-                                        ("Optional · 25 KB", pal.muted)
-                                    };
-                                    ui.label(
-                                        RichText::new(badge_txt)
-                                            .size(11.0)
-                                            .strong()
-                                            .color(badge_col),
-                                    );
-                                });
-                            });
-                            ui.add_space(3.0);
+                // Android Companion App: No-Debugging Wi-Fi Mirror + 1-click ADB installer
+                let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+                if self.companion_ip_input.is_empty() {
+                    if let Some(ip) = ready_dev.and_then(|d| d.wifi_ip.as_deref()) {
+                        self.companion_ip_input = ip.to_string();
+                    }
+                }
+                let mut connect_no_debug = false;
+                Frame::new()
+                    .fill(pal.glass_card)
+                    .stroke(pal.glass_stroke)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(
-                                    "Quick Wi-Fi IP copy, Wireless Debugging shortcut, keep-awake bridge & phone ping.",
-                                )
-                                .size(11.0)
-                                .color(pal.muted),
+                                RichText::new("Android Companion (No Debugging)")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(pal.text),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (badge_txt, badge_col) = if snap.companion_busy {
+                                    ("Working...", pal.warn)
+                                } else if snap.companion_installed == Some(true) {
+                                    ("Installed", pal.ok)
+                                } else {
+                                    ("29 KB APK", pal.muted)
+                                };
+                                ui.label(
+                                    RichText::new(badge_txt)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(badge_col),
+                                );
+                            });
+                        });
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(
+                                "Mirror & touch-control your phone over Wi-Fi with USB/Wireless Debugging OFF.",
+                            )
+                            .size(11.0)
+                            .color(pal.muted),
+                        );
+                        ui.add_space(8.0);
+
+                        // Direct No-Debugging Wi-Fi Mirror Connect bar (works even with ZERO ADB!)
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.companion_ip_input)
+                                    .hint_text("Phone IP (e.g. 192.168.1.100)")
+                                    .desired_width(210.0),
+                            );
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !self.companion_ip_input.trim().is_empty()
+                            {
+                                connect_no_debug = true;
+                            }
+                            if ui
+                                .add(header_action_pill("Connect Mirror", true, pal))
+                                .on_hover_text(
+                                    "Connect to Android Desk Companion on port 27200 (no debugging needed)",
+                                )
+                                .clicked()
+                            {
+                                connect_no_debug = true;
+                            }
+                        });
+
+                        // 1-click APK installer & tools when a device is connected via ADB
+                        if let Some(dev) = ready_dev {
                             ui.add_space(8.0);
                             ui.add_enabled_ui(!snap.companion_busy, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     if snap.companion_installed == Some(true) {
                                         if ui
-                                            .add(header_action_pill("Open on Phone", true, pal))
+                                            .add(header_action_pill("Open on Phone", false, pal))
                                             .clicked()
                                         {
                                             backend.send(WorkerCommand::OpenCompanion {
@@ -3896,7 +3999,7 @@ impl AndroidDeskApp {
                                             });
                                         }
                                         if ui
-                                            .add(header_action_pill("Reinstall", false, pal))
+                                            .add(header_action_pill("Update APK", false, pal))
                                             .clicked()
                                         {
                                             backend.send(WorkerCommand::InstallCompanion {
@@ -3914,7 +4017,7 @@ impl AndroidDeskApp {
                                     } else if ui
                                         .add(header_action_pill(
                                             "Install Companion App",
-                                            true,
+                                            false,
                                             pal,
                                         ))
                                         .on_hover_text(
@@ -3928,9 +4031,15 @@ impl AndroidDeskApp {
                                     }
                                 });
                             });
-                        });
-                    ui.add_space(10.0);
+                        }
+                    });
+                if connect_no_debug && !self.companion_ip_input.trim().is_empty() {
+                    backend.send(WorkerCommand::ConnectCompanionMirror {
+                        endpoint: self.companion_ip_input.trim().to_string(),
+                    });
+                    self.overlay = DexOverlay::None;
                 }
+                ui.add_space(10.0);
 
                 // Section header + amber "+ Add New Device" button
                 let mut toggle_add = false;
@@ -5464,4 +5573,20 @@ fn paint_qs_glyph(p: &egui::Painter, c: Pos2, glyph: QsGlyph, fg: Color32) {
             p.circle_filled(c, 3.6, fg);
         }
     }
+}
+
+fn paint_google_g_logo(p: &egui::Painter, c: Pos2, r: f32) {
+    let w = 2.9;
+    // Red (top-left to top-right)
+    paint_arc(p, c, r, -2.55, -0.58, Stroke::new(w, Color32::from_rgb(234, 67, 53)));
+    // Yellow (left)
+    paint_arc(p, c, r, 2.55, 3.74, Stroke::new(w, Color32::from_rgb(251, 188, 5)));
+    // Green (bottom)
+    paint_arc(p, c, r, 0.65, 2.55, Stroke::new(w, Color32::from_rgb(52, 168, 83)));
+    // Blue (right arc + horizontal bar)
+    paint_arc(p, c, r, -0.05, 0.72, Stroke::new(w, Color32::from_rgb(66, 133, 244)));
+    p.line_segment(
+        [Pos2::new(c.x + 0.5, c.y + 0.4), Pos2::new(c.x + r + 0.6, c.y + 0.4)],
+        Stroke::new(w, Color32::from_rgb(66, 133, 244)),
+    );
 }

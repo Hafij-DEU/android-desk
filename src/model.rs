@@ -494,6 +494,9 @@ pub enum WorkerCommand {
     PingCompanion {
         serial: String,
     },
+    ConnectCompanionMirror {
+        endpoint: String,
+    },
     UpdateConfig(PersistedConfig),
     Shutdown,
 }

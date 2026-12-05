@@ -120,15 +120,17 @@ impl ManagedTab {
                 let _ = c.wait();
             }
         }
-        let _ = quiet_cmd(&self.adb_path)
-            .args([
-                "-s",
-                &self.serial,
-                "forward",
-                "--remove",
-                &format!("tcp:{}", self.port),
-            ])
-            .output();
+        if self.port != 0 {
+            let _ = quiet_cmd(&self.adb_path)
+                .args([
+                    "-s",
+                    &self.serial,
+                    "forward",
+                    "--remove",
+                    &format!("tcp:{}", self.port),
+                ])
+                .output();
+        }
     }
 }
 
@@ -283,6 +285,68 @@ impl EmbeddedManager {
                     port,
                     start_pkg,
                     turn_screen_off,
+                    stop,
+                    frame,
+                    status,
+                    ctrl_rx,
+                    repaint_ctx,
+                );
+            })
+            .ok();
+
+        Ok(view)
+    }
+
+    /// Connect directly to the Android Desk Companion app over Wi-Fi (port 27200) with ZERO ADB
+    /// and ZERO USB/Wireless Debugging enabled on the phone.
+    pub fn launch_companion_mirror(
+        &self,
+        endpoint: &str,
+        title: String,
+        repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    ) -> Result<EmbeddedTabView> {
+        let trimmed = endpoint.trim();
+        if trimmed.is_empty() {
+            bail!("Enter the phone's Wi-Fi IP address shown in the Android Desk Companion app");
+        }
+        let target = if trimmed.contains(':') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:27200")
+        };
+
+        let id = NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed);
+        let frame = Arc::new(Mutex::new(None));
+        let status = Arc::new(Mutex::new(TabStatus::Connecting));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<EmbeddedControl>();
+
+        let view = EmbeddedTabView {
+            id,
+            serial: format!("companion:{target}"),
+            package: None,
+            title,
+            preset_summary: "No-Debug Wi-Fi".to_string(),
+            frame: Arc::clone(&frame),
+            status: Arc::clone(&status),
+            ctrl_tx,
+        };
+
+        let managed = ManagedTab {
+            view: view.clone(),
+            stop: Arc::clone(&stop),
+            child: Arc::new(Mutex::new(None)),
+            adb_path: PathBuf::new(),
+            serial: view.serial.clone(),
+            port: 0,
+        };
+        self.tabs.lock().unwrap().insert(id, managed);
+
+        thread::Builder::new()
+            .name(format!("android-desk-companion-{id}"))
+            .spawn(move || {
+                run_companion_mirror_stream(
+                    target,
                     stop,
                     frame,
                     status,
@@ -494,6 +558,185 @@ fn run_embedded_stream(
                     }
                 }
             }
+        }
+    }
+
+    if !stop.load(Ordering::SeqCst) {
+        set_status(&status_slot, TabStatus::Closed, &repaint_ctx);
+    }
+}
+
+fn run_companion_mirror_stream(
+    addr: String,
+    stop: Arc<AtomicBool>,
+    frame_slot: Arc<Mutex<Option<DecodedFrame>>>,
+    status_slot: Arc<Mutex<TabStatus>>,
+    ctrl_rx: mpsc::Receiver<EmbeddedControl>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+) {
+    let Ok(sock_addr) = addr.parse::<std::net::SocketAddr>() else {
+        set_status(
+            &status_slot,
+            TabStatus::Error(format!("Invalid IP:port address: {addr}")),
+            &repaint_ctx,
+        );
+        return;
+    };
+
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5)) else {
+        set_status(
+            &status_slot,
+            TabStatus::Error(format!(
+                "Could not reach {addr}. Open Android Desk Companion on phone and tap Start Wi-Fi Mirror."
+            )),
+            &repaint_ctx,
+        );
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+
+    // Spawn control writer thread on a cloned handle of the same TCP socket
+    if let Ok(mut write_sock) = stream.try_clone() {
+        let stop_ctrl = Arc::clone(&stop);
+        thread::spawn(move || {
+            let mut down_pt: Option<(i32, i32, std::time::Instant)> = None;
+            while !stop_ctrl.load(Ordering::SeqCst) {
+                match ctrl_rx.recv_timeout(Duration::from_millis(150)) {
+                    Ok(msg) => {
+                        let pkt: Option<Vec<u8>> = match msg {
+                            EmbeddedControl::Touch {
+                                action: 0,
+                                x,
+                                y,
+                                ..
+                            } => {
+                                down_pt = Some((x, y, std::time::Instant::now()));
+                                None
+                            }
+                            EmbeddedControl::Touch {
+                                action: 1,
+                                x,
+                                y,
+                                width,
+                                height,
+                            } => {
+                                if let Some((x1, y1, t0)) = down_pt.take() {
+                                    let dist = ((x - x1).abs() + (y - y1).abs()) as u32;
+                                    if dist < 14 {
+                                        let mut b = Vec::with_capacity(9);
+                                        b.push(0x10u8);
+                                        b.extend_from_slice(&(x.clamp(0, 65535) as u16).to_be_bytes());
+                                        b.extend_from_slice(&(y.clamp(0, 65535) as u16).to_be_bytes());
+                                        b.extend_from_slice(&width.to_be_bytes());
+                                        b.extend_from_slice(&height.to_be_bytes());
+                                        Some(b)
+                                    } else {
+                                        let dur = (t0.elapsed().as_millis() as u16).clamp(80, 1200);
+                                        let mut b = Vec::with_capacity(15);
+                                        b.push(0x11u8);
+                                        b.extend_from_slice(&(x1.clamp(0, 65535) as u16).to_be_bytes());
+                                        b.extend_from_slice(&(y1.clamp(0, 65535) as u16).to_be_bytes());
+                                        b.extend_from_slice(&(x.clamp(0, 65535) as u16).to_be_bytes());
+                                        b.extend_from_slice(&(y.clamp(0, 65535) as u16).to_be_bytes());
+                                        b.extend_from_slice(&width.to_be_bytes());
+                                        b.extend_from_slice(&height.to_be_bytes());
+                                        b.extend_from_slice(&dur.to_be_bytes());
+                                        Some(b)
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            EmbeddedControl::Scroll {
+                                x,
+                                y,
+                                width,
+                                height,
+                                vscroll,
+                                ..
+                            } => {
+                                let dy = if vscroll > 0 { 160 } else { -160 };
+                                let y2 = (y + dy).clamp(0, height as i32);
+                                let mut b = Vec::with_capacity(15);
+                                b.push(0x11u8);
+                                b.extend_from_slice(&(x.clamp(0, 65535) as u16).to_be_bytes());
+                                b.extend_from_slice(&(y.clamp(0, 65535) as u16).to_be_bytes());
+                                b.extend_from_slice(&(x.clamp(0, 65535) as u16).to_be_bytes());
+                                b.extend_from_slice(&(y2.clamp(0, 65535) as u16).to_be_bytes());
+                                b.extend_from_slice(&width.to_be_bytes());
+                                b.extend_from_slice(&height.to_be_bytes());
+                                b.extend_from_slice(&180u16.to_be_bytes());
+                                Some(b)
+                            }
+                            EmbeddedControl::BackOrScreenOn => Some(vec![0x12u8, 1u8]),
+                            EmbeddedControl::Keycode { keycode: 3 } => Some(vec![0x12u8, 2u8]),
+                            EmbeddedControl::Keycode { keycode: 187 } => Some(vec![0x12u8, 3u8]),
+                            _ => None,
+                        };
+                        if let Some(bytes) = pkt {
+                            if write_sock.write_all(&bytes).is_err() {
+                                break;
+                            }
+                            let _ = write_sock.flush();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+    }
+
+    let mut hdr = [0u8; 9];
+    let mut jpeg_buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut seq: u64 = 0;
+
+    while !stop.load(Ordering::SeqCst) {
+        match stream.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+        if hdr[0] != 0x01 {
+            break;
+        }
+        let w = u16::from_be_bytes([hdr[1], hdr[2]]) as u32;
+        let h = u16::from_be_bytes([hdr[3], hdr[4]]) as u32;
+        let len = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as usize;
+        if len == 0 || len > 8 * 1024 * 1024 {
+            break;
+        }
+        jpeg_buf.resize(len, 0);
+        if stream.read_exact(&mut jpeg_buf).is_err() {
+            break;
+        }
+
+        if let Ok(img) = image::load_from_memory_with_format(&jpeg_buf, image::ImageFormat::Jpeg) {
+            let rgba = img.to_rgba8();
+            let (fw, fh) = rgba.dimensions();
+            seq = seq.wrapping_add(1);
+            if let Ok(mut slot) = frame_slot.lock() {
+                *slot = Some(DecodedFrame {
+                    seq,
+                    width: fw as usize,
+                    height: fh as usize,
+                    rgba: rgba.into_raw(),
+                });
+            }
+            set_status(
+                &status_slot,
+                TabStatus::Streaming {
+                    width: fw.max(w),
+                    height: fh.max(h),
+                },
+                &repaint_ctx,
+            );
         }
     }
 

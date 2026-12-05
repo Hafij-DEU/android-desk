@@ -11,8 +11,9 @@ OUT_APK="$ROOT/assets/runtime/android-desk-companion.apk"
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
-mkdir -p "$BUILD_DIR/res/mipmap-xxhdpi" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/gen"
+mkdir -p "$BUILD_DIR/res/mipmap-xxhdpi" "$BUILD_DIR/res/xml" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/gen"
 cp "$ROOT/assets/android-desk-128.png" "$BUILD_DIR/res/mipmap-xxhdpi/ic_launcher.png"
+cp "$COMP/res/xml/accessibility_service_config.xml" "$BUILD_DIR/res/xml/accessibility_service_config.xml"
 
 # 1. Compile & link Android resources into base APK
 "$BT/aapt2" compile --dir "$BUILD_DIR/res" -o "$BUILD_DIR/res.zip"
@@ -28,7 +29,9 @@ javac --release 11 \
   -cp "$PLATFORM" \
   -d "$BUILD_DIR/classes" \
   "$COMP/src/com/androiddesk/companion/MainActivity.java" \
-  "$COMP/src/com/androiddesk/companion/BridgeService.java"
+  "$COMP/src/com/androiddesk/companion/BridgeService.java" \
+  "$COMP/src/com/androiddesk/companion/MirrorService.java" \
+  "$COMP/src/com/androiddesk/companion/TouchControlService.java"
 
 "$BT/d8" --lib "$PLATFORM" --output "$BUILD_DIR/dex" "$BUILD_DIR/classes/com/androiddesk/companion/"*.class
 
