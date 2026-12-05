@@ -1,0 +1,5420 @@
+use crate::config::{active_preset, all_presets};
+use crate::embedded::{EmbeddedControl, EmbeddedTabView, TabStatus};
+use crate::model::{
+    ActiveWindow, AdbDevice, AndroidApp, AudioStream, CallLogEntry, ContactEntry, DeviceKeyAction,
+    DeviceTelemetry, LaunchMode, MediaSessionInfo, NotificationItem, PersistedConfig, QuickToggle,
+    SmsMessage, StatusToast, ToastKind, ToolStatus, TransportKind, WindowMode, WindowPreset,
+    WorkerCommand,
+};
+use crate::worker::BackendHandle;
+use egui::{
+    Align, Color32, ColorImage, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
+    Frame, Layout, Margin, Pos2, Rect, ResizeDirection, RichText, Sense, Shadow, Stroke,
+    TextureHandle, TextureOptions, Vec2, ViewportCommand,
+};
+use std::collections::HashMap;
+use std::time::Duration;
+
+const INTER_FONT: &[u8] = include_bytes!("../assets/Inter.ttf");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DexOverlay {
+    None,
+    AppDrawer,
+    Recents,
+    Phone,
+    Messages,
+    QuickPanel,
+    Notifications,
+    DeviceWifi,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhoneSubTab {
+    Recents,
+    Contacts,
+    Keypad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppFilter {
+    All,
+    Pinned,
+}
+
+pub struct AndroidDeskApp {
+    backend: BackendHandle,
+    overlay: DexOverlay,
+    search: String,
+    google_query: String,
+    add_device_expanded: bool,
+    renaming_serial: Option<String>,
+    rename_buf: String,
+    phone_subtab: PhoneSubTab,
+    dial_number: String,
+    contact_search: String,
+    sms_to: String,
+    sms_body: String,
+    sms_search: String,
+    app_filter: AppFilter,
+    icon_textures: HashMap<String, TextureHandle>,
+    tab_textures: HashMap<u64, (u64, TextureHandle)>,
+    active_tab_id: Option<u64>,
+    last_worker_tab_id: Option<u64>,
+    pointer_down_tab: Option<u64>,
+    wifi_connect_input: String,
+    wifi_pair_endpoint: String,
+    wifi_pair_code: String,
+    tcpip_port_input: String,
+    new_preset_name: String,
+    new_preset_w: String,
+    new_preset_h: String,
+    new_preset_dpi: String,
+    adb_override_buf: String,
+    scrcpy_override_buf: String,
+    show_logs: bool,
+    theme_applied: Option<bool>,
+}
+
+impl AndroidDeskApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, backend: BackendHandle) -> Self {
+        install_inter_font(&cc.egui_ctx);
+        backend.set_repaint_ctx(cc.egui_ctx.clone());
+        let (adb_ov, scrcpy_ov, recent_wifi) = {
+            let st = backend.state.lock().unwrap();
+            (
+                st.config.adb_override.clone().unwrap_or_default(),
+                st.config.scrcpy_override.clone().unwrap_or_default(),
+                st.config
+                    .recent_wifi_endpoints
+                    .first()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+
+        Self {
+            backend,
+            overlay: DexOverlay::AppDrawer,
+            search: String::new(),
+            google_query: String::new(),
+            add_device_expanded: false,
+            renaming_serial: None,
+            rename_buf: String::new(),
+            phone_subtab: PhoneSubTab::Recents,
+            dial_number: String::new(),
+            contact_search: String::new(),
+            sms_to: String::new(),
+            sms_body: String::new(),
+            sms_search: String::new(),
+            app_filter: AppFilter::All,
+            icon_textures: HashMap::new(),
+            tab_textures: HashMap::new(),
+            active_tab_id: None,
+            last_worker_tab_id: None,
+            pointer_down_tab: None,
+            wifi_connect_input: recent_wifi,
+            wifi_pair_endpoint: String::new(),
+            wifi_pair_code: String::new(),
+            tcpip_port_input: "5555".to_string(),
+            new_preset_name: String::new(),
+            new_preset_w: "1440".to_string(),
+            new_preset_h: "900".to_string(),
+            new_preset_dpi: "200".to_string(),
+            adb_override_buf: adb_ov,
+            scrcpy_override_buf: scrcpy_ov,
+            show_logs: false,
+            theme_applied: None,
+        }
+    }
+
+    fn apply_theme_if_needed(&mut self, ctx: &egui::Context, dark: bool) {
+        if self.theme_applied == Some(dark) {
+            return;
+        }
+        self.theme_applied = Some(dark);
+        let mut visuals = if dark {
+            let mut v = egui::Visuals::dark();
+            v.panel_fill = Color32::from_rgb(7, 11, 20);
+            v.window_fill = Color32::from_rgba_unmultiplied(15, 20, 34, 240);
+            v.extreme_bg_color = Color32::from_rgba_unmultiplied(24, 32, 52, 220);
+            v.selection.bg_fill = Color32::from_rgb(56, 134, 255);
+            v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(30, 40, 62, 200);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(30, 40, 62, 165);
+            v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(46, 61, 94, 230);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(46, 61, 94, 210);
+            v.widgets.active.bg_fill = Color32::from_rgb(56, 134, 255);
+            v.widgets.inactive.bg_stroke =
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 175, 224, 34));
+            v.widgets.hovered.bg_stroke =
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 175, 224, 72));
+            v
+        } else {
+            let mut v = egui::Visuals::light();
+            v.panel_fill = Color32::from_rgb(238, 243, 252);
+            v.window_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 244);
+            v.extreme_bg_color = Color32::from_rgb(235, 240, 248);
+            v.selection.bg_fill = Color32::from_rgb(33, 110, 245);
+            v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(232, 237, 246, 225);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(232, 237, 246, 200);
+            v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(218, 227, 242, 245);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(218, 227, 242, 235);
+            v.widgets.inactive.bg_stroke =
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 22));
+            v
+        };
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(11);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(11);
+        visuals.widgets.active.corner_radius = CornerRadius::same(11);
+        visuals.widgets.open.corner_radius = CornerRadius::same(11);
+        ctx.set_visuals(visuals);
+    }
+
+    fn drain_pending_icons(&mut self, ctx: &egui::Context) {
+        let pending = {
+            let mut st = self.backend.state.lock().unwrap();
+            if st.pending_icons.is_empty() {
+                return;
+            }
+            std::mem::take(&mut st.pending_icons)
+        };
+        for (pkg, decoded) in pending {
+            let color_img =
+                ColorImage::from_rgba_unmultiplied([decoded.width, decoded.height], &decoded.rgba);
+            let handle =
+                ctx.load_texture(format!("app_icon:{pkg}"), color_img, TextureOptions::LINEAR);
+            self.icon_textures.insert(pkg, handle);
+        }
+    }
+
+    fn save_config(&self, cfg: PersistedConfig) {
+        self.backend.send(WorkerCommand::UpdateConfig(cfg));
+    }
+
+    fn toggle_overlay(&mut self, target: DexOverlay) {
+        self.overlay = if self.overlay == target {
+            DexOverlay::None
+        } else {
+            target
+        };
+    }
+
+    fn launch_app(
+        &mut self,
+        serial: &str,
+        package: &str,
+        label: &str,
+        preset: &WindowPreset,
+        mode: LaunchMode,
+    ) {
+        match mode {
+            LaunchMode::Standalone => {
+                self.backend.send(WorkerCommand::LaunchAppWindow {
+                    serial: serial.to_string(),
+                    package: package.to_string(),
+                    app_label: label.to_string(),
+                    preset: preset.clone(),
+                });
+            }
+            LaunchMode::Tabbed => {
+                self.overlay = DexOverlay::None;
+                self.backend.send(WorkerCommand::LaunchEmbeddedTab {
+                    serial: serial.to_string(),
+                    package: Some(package.to_string()),
+                    title: label.to_string(),
+                    preset: preset.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn install_inter_font(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "Inter".to_owned(),
+        FontData::from_static(INTER_FONT).into(),
+    );
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        prop.insert(0, "Inter".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
+struct UiSnapshot {
+    tools: ToolStatus,
+    devices: Vec<AdbDevice>,
+    selected_serial: Option<String>,
+    selected_device: Option<AdbDevice>,
+    apps: Vec<AndroidApp>,
+    apps_loading: bool,
+    icons_loading: bool,
+    telemetry: DeviceTelemetry,
+    media: MediaSessionInfo,
+    notifications: Vec<NotificationItem>,
+    call_log: Vec<CallLogEntry>,
+    contacts: Vec<ContactEntry>,
+    sms_messages: Vec<SmsMessage>,
+    phone_data_loading: bool,
+    sms_loading: bool,
+    windows: Vec<ActiveWindow>,
+    embedded_tabs: Vec<EmbeddedTabView>,
+    worker_active_tab: Option<u64>,
+    recording: bool,
+    config: PersistedConfig,
+    toast: Option<StatusToast>,
+    activity_log: Vec<String>,
+}
+
+struct DexPalette {
+    dark: bool,
+    glass_bg: Color32,
+    glass_card: Color32,
+    glass_stroke: Stroke,
+    dock_bg: Color32,
+    dock_stroke: Stroke,
+    pill_bg: Color32,
+    pill_hover: Color32,
+    win_btn_bg: Color32,
+    win_btn_hover: Color32,
+    win_btn_glyph: Color32,
+    accent: Color32,
+    text: Color32,
+    muted: Color32,
+    ok: Color32,
+    warn: Color32,
+    err: Color32,
+    shadow: Shadow,
+}
+
+impl DexPalette {
+    fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark: true,
+                glass_bg: Color32::from_rgba_unmultiplied(14, 19, 33, 232),
+                glass_card: Color32::from_rgba_unmultiplied(24, 33, 54, 210),
+                glass_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                dock_bg: Color32::from_rgba_unmultiplied(12, 16, 28, 228),
+                dock_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+                pill_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                pill_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                win_btn_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                win_btn_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                win_btn_glyph: Color32::from_rgb(220, 228, 244),
+                accent: Color32::from_rgb(59, 136, 255),
+                text: Color32::from_rgb(244, 247, 255),
+                muted: Color32::from_rgb(148, 164, 196),
+                ok: Color32::from_rgb(52, 211, 153),
+                warn: Color32::from_rgb(251, 191, 36),
+                err: Color32::from_rgb(248, 113, 113),
+                shadow: Shadow {
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+                },
+            }
+        } else {
+            Self {
+                dark: false,
+                glass_bg: Color32::from_rgba_unmultiplied(252, 253, 255, 240),
+                glass_card: Color32::from_rgba_unmultiplied(243, 247, 253, 240),
+                glass_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 22)),
+                dock_bg: Color32::from_rgba_unmultiplied(250, 252, 255, 238),
+                dock_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 24)),
+                pill_bg: Color32::from_rgba_unmultiplied(15, 23, 42, 13),
+                pill_hover: Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+                win_btn_bg: Color32::from_rgb(230, 232, 236),
+                win_btn_hover: Color32::from_rgb(214, 217, 224),
+                win_btn_glyph: Color32::from_rgb(112, 116, 126),
+                accent: Color32::from_rgb(33, 110, 245),
+                text: Color32::from_rgb(15, 23, 42),
+                muted: Color32::from_rgb(94, 108, 132),
+                ok: Color32::from_rgb(16, 185, 129),
+                warn: Color32::from_rgb(217, 119, 6),
+                err: Color32::from_rgb(220, 38, 38),
+                shadow: Shadow {
+                    offset: [0, 10],
+                    blur: 28,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(15, 23, 42, 34),
+                },
+            }
+        }
+    }
+}
+
+impl AndroidDeskApp {
+    fn snapshot(&self) -> UiSnapshot {
+        let st = self.backend.state.lock().unwrap();
+        UiSnapshot {
+            tools: st.tools.clone(),
+            devices: st.devices.clone(),
+            selected_serial: st.selected_serial.clone(),
+            selected_device: st.selected_device().cloned(),
+            apps: st.apps.clone(),
+            apps_loading: st.apps_loading,
+            icons_loading: st.icons_loading,
+            telemetry: st.telemetry.clone(),
+            media: st.media.clone(),
+            notifications: st.notifications.clone(),
+            call_log: st.call_log.clone(),
+            contacts: st.contacts.clone(),
+            sms_messages: st.sms_messages.clone(),
+            phone_data_loading: st.phone_data_loading,
+            sms_loading: st.sms_loading,
+            windows: st.windows.clone(),
+            embedded_tabs: st.embedded_tabs.clone(),
+            worker_active_tab: st.active_tab_id,
+            recording: st.recording,
+            config: st.config.clone(),
+            toast: st.toast.clone(),
+            activity_log: st.activity_log.clone(),
+        }
+    }
+}
+
+impl eframe::App for AndroidDeskApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain_pending_icons(&ctx);
+        let snap = self.snapshot();
+        self.apply_theme_if_needed(&ctx, snap.config.dark_mode);
+        let pal = DexPalette::for_mode(snap.config.dark_mode);
+
+        // Sync active tab selection when a new embedded tab opens or closes
+        if snap.worker_active_tab != self.last_worker_tab_id {
+            self.last_worker_tab_id = snap.worker_active_tab;
+            self.active_tab_id = snap.worker_active_tab;
+        }
+        if let Some(cur) = self.active_tab_id {
+            if !snap.embedded_tabs.iter().any(|t| t.id == cur) {
+                self.active_tab_id = snap.embedded_tabs.last().map(|t| t.id);
+            }
+        }
+        self.tab_textures
+            .retain(|id, _| snap.embedded_tabs.iter().any(|t| t.id == *id));
+
+        ctx.request_repaint_after(Duration::from_secs(15));
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.overlay != DexOverlay::None {
+            self.overlay = DexOverlay::None;
+        }
+
+        // Ctrl+Alt+Left / Right cycles connected Android devices (matching Multi-Device Manager shortcut)
+        let cycle_dir = ctx.input(|i| {
+            if i.modifiers.ctrl && i.modifiers.alt {
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    Some(-1i32)
+                } else if i.key_pressed(egui::Key::ArrowRight) {
+                    Some(1i32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        if let Some(dir) = cycle_dir {
+            if snap.devices.len() > 1 {
+                let cur_idx = snap
+                    .selected_serial
+                    .as_deref()
+                    .and_then(|s| snap.devices.iter().position(|d| d.serial == s))
+                    .unwrap_or(0);
+                let next_idx =
+                    (cur_idx as i32 + dir).rem_euclid(snap.devices.len() as i32) as usize;
+                self.backend.send(WorkerCommand::SelectDevice(Some(
+                    snap.devices[next_idx].serial.clone(),
+                )));
+            }
+        }
+
+        // Full-bleed frameless window canvas
+        egui::CentralPanel::default()
+            .frame(Frame::new().inner_margin(Margin::ZERO))
+            .show(ui, |ui| {
+                let full_rect = ui.available_rect_before_wrap();
+                paint_dex_wallpaper(ui.painter(), full_rect, pal.dark);
+
+                // Subtle 1px frameless window border
+                ui.painter().rect_stroke(
+                    full_rect,
+                    CornerRadius::ZERO,
+                    pal.glass_stroke,
+                    egui::StrokeKind::Inside,
+                );
+
+                // Interactive resize borders for frameless window
+                handle_frameless_resize(&ctx, full_rect);
+
+                // Top Header Bar (frameless chrome + circular window controls + device pill)
+                let top_h = 52.0;
+                let top_rect =
+                    Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), top_h));
+                self.render_frameless_header(ui, &ctx, top_rect, &snap, &pal);
+
+                // Desktop workspace region (between header and floating bottom dock)
+                let dock_reserve = 78.0;
+                let work_rect = Rect::from_min_max(
+                    Pos2::new(full_rect.left(), full_rect.top() + top_h),
+                    Pos2::new(full_rect.right(), full_rect.bottom() - dock_reserve),
+                );
+
+                // Desktop shortcuts & ambient clock OR active Embedded Tabbed Workspace
+                if self.active_tab_id.is_some() && !snap.embedded_tabs.is_empty() {
+                    self.render_embedded_tab_workspace(ui, &ctx, work_rect, &snap, &pal);
+                } else {
+                    self.render_desktop_surface(ui, work_rect, &snap, &pal);
+                }
+
+                // Floating Overlays (App Drawer, Phone, Messages, Quick Panel, Notifications, Multi-Device, Settings)
+                match self.overlay {
+                    DexOverlay::None => {}
+                    DexOverlay::AppDrawer => {
+                        self.render_app_drawer_overlay(&ctx, work_rect, &snap, &pal);
+                    }
+                    DexOverlay::Recents => {
+                        self.render_recents_overlay(&ctx, work_rect, &snap, &pal);
+                    }
+                    DexOverlay::Phone => {
+                        self.render_phone_flyout(&ctx, work_rect, &snap, &pal);
+                    }
+                    DexOverlay::Messages => {
+                        self.render_messages_flyout(&ctx, work_rect, &snap, &pal);
+                    }
+                    DexOverlay::QuickPanel => {
+                        self.render_quick_panel_flyout(&ctx, work_rect, &snap, &pal);
+                    }
+                    DexOverlay::Notifications => {
+                        self.render_notifications_flyout(&ctx, work_rect, &snap, &pal);
+                    }
+                    DexOverlay::DeviceWifi => {
+                        self.render_wifi_flyout(&ctx, work_rect, &snap, &pal);
+                    }
+                    DexOverlay::Settings => {
+                        self.render_settings_modal(&ctx, work_rect, &snap, &pal);
+                    }
+                }
+
+                // Floating Detached Pill Samsung DeX Bottom Dock
+                let dock_margin_x = 16.0;
+                let dock_h = 56.0;
+                let dock_rect = Rect::from_min_max(
+                    Pos2::new(
+                        full_rect.left() + dock_margin_x,
+                        full_rect.bottom() - dock_h - 12.0,
+                    ),
+                    Pos2::new(full_rect.right() - dock_margin_x, full_rect.bottom() - 12.0),
+                );
+                self.render_floating_dex_dock(&ctx, dock_rect, &snap, &pal);
+
+                // Floating Toast Banner (top-center, below header)
+                if let Some(toast) = &snap.toast {
+                    if toast.created_at.elapsed() < Duration::from_secs(7) {
+                        render_floating_toast(&ctx, full_rect, toast, &pal);
+                    }
+                }
+            });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.backend.shutdown();
+    }
+}
+
+impl AndroidDeskApp {
+    fn render_frameless_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+        let preset = active_preset(&snap.config);
+        let backend = self.backend.clone();
+        let current_overlay = self.overlay;
+
+        // Background drag region for moving / double-click maximizing the frameless window
+        let drag_resp = ui.interact(rect, egui::Id::new("header_drag_bg"), Sense::click_and_drag());
+        if drag_resp.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+        } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        let inner = rect.shrink2(Vec2::new(16.0, 8.0));
+        let mut next_overlay: Option<DexOverlay> = None;
+        let mut toggle_theme = false;
+        let mut new_launch_mode: Option<LaunchMode> = None;
+
+        // Explicit non-overlapping left and right rects (mathematically cannot collide)
+        let right_w = 154.0;
+        let right_rect = Rect::from_min_max(
+            Pos2::new((inner.right() - right_w).max(inner.left()), inner.top()),
+            inner.max,
+        );
+        let left_rect = Rect::from_min_max(
+            inner.min,
+            Pos2::new((right_rect.left() - 10.0).max(inner.left()), inner.bottom()),
+        );
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Android Desk")
+                        .size(14.5)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.add_space(6.0);
+
+                let (dot_color, dev_text) = match &snap.selected_device {
+                    Some(d) if d.state.is_ready() => {
+                        let batt = snap
+                            .telemetry
+                            .battery_level
+                            .map(|b| {
+                                let ch = if snap.telemetry.charging { "+" } else { "" };
+                                format!(" · {b}%{ch}")
+                            })
+                            .unwrap_or_default();
+                        (
+                            pal.ok,
+                            format!(
+                                "{} · {}{}",
+                                truncate_str(&d.model, 16),
+                                d.transport.label(),
+                                batt
+                            ),
+                        )
+                    }
+                    Some(d) => (pal.warn, format!("{} ({})", d.model, d.state.label())),
+                    None => (pal.muted, "Connect phone".to_string()),
+                };
+
+                let pill_resp = Frame::new()
+                    .fill(if current_overlay == DexOverlay::DeviceWifi {
+                        pal.accent
+                    } else {
+                        pal.pill_bg
+                    })
+                    .stroke(pal.glass_stroke)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                3.6,
+                                if current_overlay == DexOverlay::DeviceWifi {
+                                    Color32::WHITE
+                                } else {
+                                    dot_color
+                                },
+                            );
+                            ui.label(
+                                RichText::new(dev_text).size(12.0).color(
+                                    if current_overlay == DexOverlay::DeviceWifi {
+                                        Color32::WHITE
+                                    } else {
+                                        pal.text
+                                    },
+                                ),
+                            );
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if pill_resp.on_hover_text("Devices & Wireless ADB").clicked() {
+                    next_overlay = Some(DexOverlay::DeviceWifi);
+                }
+
+                ui.add_space(6.0);
+
+                // Always-visible Standalone vs App Group mode switch right in the top bar
+                for mode in [LaunchMode::Standalone, LaunchMode::Tabbed] {
+                    let lbl = match mode {
+                        LaunchMode::Standalone => "Standalone",
+                        LaunchMode::Tabbed => "App Group",
+                    };
+                    if ui
+                        .add(segment_pill(lbl, snap.config.launch_mode == mode, pal))
+                        .on_hover_text(match mode {
+                            LaunchMode::Standalone => "Open apps in separate OS windows",
+                            LaunchMode::Tabbed => {
+                                "Open apps inside Android Desk with the tablet-style App Group bar"
+                            }
+                        })
+                        .clicked()
+                    {
+                        new_launch_mode = Some(mode);
+                    }
+                }
+
+                ui.add_space(6.0);
+
+                if let Some(dev) = ready_dev {
+                    if snap.tools.scrcpy_supports_vd
+                        && ui
+                            .add(header_action_pill("Virtual Desktop", true, pal))
+                            .clicked()
+                    {
+                        match snap.config.launch_mode {
+                            LaunchMode::Standalone => {
+                                backend.send(WorkerCommand::LaunchVirtualDesktop {
+                                    serial: dev.serial.clone(),
+                                    preset: preset.clone(),
+                                });
+                            }
+                            LaunchMode::Tabbed => {
+                                backend.send(WorkerCommand::LaunchEmbeddedTab {
+                                    serial: dev.serial.clone(),
+                                    package: None,
+                                    title: "Virtual Desktop".to_string(),
+                                    preset: preset.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if snap.tools.scrcpy_path.is_some()
+                        && ui
+                            .add(header_action_pill("Mirror", false, pal))
+                            .clicked()
+                    {
+                        backend.send(WorkerCommand::LaunchFullMirror {
+                            serial: dev.serial.clone(),
+                            device_model: dev.model.clone(),
+                        });
+                    }
+                }
+            });
+        });
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                if circular_window_btn(ui, WindowBtnKind::Close, pal, is_maximized)
+                    .on_hover_text("Close")
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                if circular_window_btn(ui, WindowBtnKind::Maximize, pal, is_maximized)
+                    .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                }
+                if circular_window_btn(ui, WindowBtnKind::Minimize, pal, is_maximized)
+                    .on_hover_text("Minimize")
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+
+                ui.add_space(4.0);
+
+                if circular_theme_btn(ui, pal)
+                    .on_hover_text(if pal.dark {
+                        "Switch to Light Frost"
+                    } else {
+                        "Switch to DeX Dark"
+                    })
+                    .clicked()
+                {
+                    toggle_theme = true;
+                }
+            });
+        });
+
+        if let Some(target) = next_overlay {
+            self.toggle_overlay(target);
+        }
+        if let Some(mode) = new_launch_mode {
+            let mut cfg = snap.config.clone();
+            cfg.launch_mode = mode;
+            self.save_config(cfg);
+        }
+        if toggle_theme {
+            let mut cfg = snap.config.clone();
+            cfg.dark_mode = !cfg.dark_mode;
+            self.save_config(cfg);
+        }
+    }
+
+    fn render_floating_dex_dock(
+        &mut self,
+        ctx: &egui::Context,
+        dock_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+        let current_overlay = self.overlay;
+        let backend = self.backend.clone();
+        let icon_textures = &self.icon_textures;
+
+        let mut toggle_target: Option<DexOverlay> = None;
+        let mut focus_tab_id: Option<u64> = None;
+        let mut go_home_desktop = false;
+        let current_active_tab = self.active_tab_id;
+
+        egui::Area::new(egui::Id::new("dex_floating_dock"))
+            .fixed_pos(dock_rect.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                // Allocate the exact dock outer rect so child scopes have exact bounds (fixes Area width=0 bug!)
+                let (outer_rect, _) = ui.allocate_exact_size(dock_rect.size(), Sense::hover());
+                // Paint shadow + glass pill background
+                ui.painter().add(pal.shadow.as_shape(outer_rect, CornerRadius::same(22)));
+                ui.painter()
+                    .rect_filled(outer_rect, CornerRadius::same(22), pal.dock_bg);
+                ui.painter().rect_stroke(
+                    outer_rect,
+                    CornerRadius::same(22),
+                    pal.dock_stroke,
+                    egui::StrokeKind::Inside,
+                );
+
+                let inner = outer_rect.shrink2(Vec2::new(12.0, 8.0));
+                let right_w = 346.0_f32.min(inner.width() * 0.52);
+                let right_rect = Rect::from_min_max(
+                    Pos2::new(inner.right() - right_w, inner.top()),
+                    inner.max,
+                );
+                let left_rect = Rect::from_min_max(
+                    inner.min,
+                    Pos2::new((right_rect.left() - 12.0).max(inner.left()), inner.bottom()),
+                );
+
+                // Left section of floating dock (Apps button + Back/Home/Recents + Active Tabs/Windows)
+                ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                    ui.set_clip_rect(left_rect);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let drawer_open = current_overlay == DexOverlay::AppDrawer;
+                        let (btn_rect, btn_resp) =
+                            ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                        let bg = if drawer_open {
+                            pal.accent
+                        } else if btn_resp.hovered() {
+                            pal.pill_hover
+                        } else {
+                            pal.pill_bg
+                        };
+                        ui.painter()
+                            .rect_filled(btn_rect, CornerRadius::same(13), bg);
+                        let dot_color = if drawer_open { Color32::WHITE } else { pal.text };
+                        let c = btn_rect.center();
+                        for gx in -1..=1 {
+                            for gy in -1..=1 {
+                                ui.painter().circle_filled(
+                                    Pos2::new(c.x + gx as f32 * 6.8, c.y + gy as f32 * 6.8),
+                                    2.0,
+                                    dot_color,
+                                );
+                            }
+                        }
+                        if btn_resp.on_hover_text("App Drawer").clicked() {
+                            toggle_target = Some(DexOverlay::AppDrawer);
+                        }
+
+                        ui.add_space(4.0);
+
+                        ui.add_enabled_ui(ready_dev.is_some(), |ui| {
+                            let active_tab_ref = current_active_tab
+                                .and_then(|id| snap.embedded_tabs.iter().find(|t| t.id == id));
+                            for (kind, tip, action) in [
+                                (NavGlyph::Back, "Back", DeviceKeyAction::Back),
+                                (NavGlyph::Home, "Home (DeX Desktop)", DeviceKeyAction::Home),
+                                (NavGlyph::Recents, "Switch Tabs / Recents", DeviceKeyAction::Recents),
+                            ] {
+                                if dock_nav_btn(ui, kind, pal).on_hover_text(tip).clicked() {
+                                    match kind {
+                                        NavGlyph::Back => {
+                                            if let Some(tab) = active_tab_ref {
+                                                tab.send_control(EmbeddedControl::BackOrScreenOn);
+                                            } else if let Some(d) = ready_dev {
+                                                backend.send(WorkerCommand::SendKey {
+                                                    serial: d.serial.clone(),
+                                                    action,
+                                                });
+                                            }
+                                        }
+                                        NavGlyph::Home => {
+                                            // Samsung DeX Home: return to DeX Desktop (keeping tabs alive in dock)
+                                            if current_active_tab.is_some()
+                                                || current_overlay != DexOverlay::None
+                                            {
+                                                go_home_desktop = true;
+                                            } else if let Some(d) = ready_dev {
+                                                backend.send(WorkerCommand::SendKey {
+                                                    serial: d.serial.clone(),
+                                                    action,
+                                                });
+                                            }
+                                        }
+                                        NavGlyph::Recents => {
+                                            // Android-style Recents Overview showing live preview cards of all open apps
+                                            toggle_target = Some(DexOverlay::Recents);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 24.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(sep_r.center().x, sep_r.top() + 2.0),
+                                Pos2::new(sep_r.center().x, sep_r.bottom() - 2.0),
+                            ],
+                            pal.glass_stroke,
+                        );
+
+                        if snap.windows.is_empty() && snap.embedded_tabs.is_empty() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if drawer_open {
+                                            "Show Desktop"
+                                        } else {
+                                            "All Apps"
+                                        })
+                                        .size(12.5)
+                                        .color(pal.muted),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                toggle_target = Some(DexOverlay::AppDrawer);
+                            }
+                        } else {
+                            for tab in &snap.embedded_tabs {
+                                let is_cur = current_active_tab == Some(tab.id);
+                                let pill = Frame::new()
+                                    .fill(if is_cur { pal.pill_hover } else { pal.pill_bg })
+                                    .stroke(pal.glass_stroke)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            draw_app_icon_map(
+                                                icon_textures,
+                                                ui,
+                                                tab.package.as_deref().unwrap_or("desktop"),
+                                                &tab.title,
+                                                22.0,
+                                                6,
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(truncate_str(&tab.title, 13))
+                                                            .size(12.5)
+                                                            .color(pal.text),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                focus_tab_id = Some(tab.id);
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .size(13.0)
+                                                            .color(pal.muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Close tab")
+                                                .clicked()
+                                            {
+                                                backend
+                                                    .send(WorkerCommand::CloseEmbeddedTab(tab.id));
+                                            }
+                                        });
+                                    });
+                                let r = pill.response.rect;
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(r.left() + 10.0, r.bottom() - 1.5),
+                                        Pos2::new(r.right() - 10.0, r.bottom() - 1.5),
+                                    ],
+                                    Stroke::new(
+                                        if is_cur { 2.8 } else { 1.6 },
+                                        if is_cur { pal.accent } else { pal.muted },
+                                    ),
+                                );
+                            }
+
+                            for win in &snap.windows {
+                                let short_name = win.title.trim_start_matches("Android Desk · ");
+                                let pkg = match &win.mode {
+                                    WindowMode::AppWindow { package, .. } => Some(package.as_str()),
+                                    _ => None,
+                                };
+                                let pill = Frame::new()
+                                    .fill(pal.pill_bg)
+                                    .stroke(pal.glass_stroke)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            draw_app_icon_map(
+                                                icon_textures,
+                                                ui,
+                                                pkg.unwrap_or("desktop"),
+                                                short_name,
+                                                22.0,
+                                                6,
+                                            );
+                                            ui.label(
+                                                RichText::new(truncate_str(short_name, 13))
+                                                    .size(12.5)
+                                                    .color(pal.text),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .size(13.0)
+                                                            .color(pal.muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Close window")
+                                                .clicked()
+                                            {
+                                                backend.send(WorkerCommand::StopWindow(win.id));
+                                            }
+                                        });
+                                    });
+                                let r = pill.response.rect;
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(r.left() + 10.0, r.bottom() - 1.5),
+                                        Pos2::new(r.right() - 10.0, r.bottom() - 1.5),
+                                    ],
+                                    Stroke::new(2.4, pal.ok),
+                                );
+                            }
+                        }
+                    });
+                });
+
+                // Right section of floating dock (Wi-Fi, Controls, Bell, Settings, Clock — flush right!)
+                ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let now = jiff::ZonedDateTime::now();
+                        let time_str = now.strftime("%H:%M").to_string();
+                        let date_str = now.strftime("%b %d").to_string();
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = -1.0;
+                            ui.label(
+                                RichText::new(time_str)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                            ui.label(RichText::new(date_str).size(10.0).color(pal.muted));
+                        });
+
+                        ui.add_space(4.0);
+
+                        if dock_tray_icon_btn(
+                            ui,
+                            TrayGlyph::Gear,
+                            current_overlay == DexOverlay::Settings,
+                            None,
+                            pal,
+                        )
+                        .on_hover_text("Settings")
+                        .clicked()
+                        {
+                            toggle_target = Some(DexOverlay::Settings);
+                        }
+
+                        let badge = if snap.notifications.is_empty() {
+                            None
+                        } else {
+                            Some(snap.notifications.len())
+                        };
+                        if dock_tray_icon_btn(
+                            ui,
+                            TrayGlyph::Bell,
+                            current_overlay == DexOverlay::Notifications,
+                            badge,
+                            pal,
+                        )
+                        .on_hover_text("Notifications")
+                        .clicked()
+                        {
+                            toggle_target = Some(DexOverlay::Notifications);
+                        }
+
+                        if dock_tray_icon_btn(
+                            ui,
+                            TrayGlyph::Sliders,
+                            current_overlay == DexOverlay::QuickPanel,
+                            None,
+                            pal,
+                        )
+                        .on_hover_text("Quick Panel (Media & Volume)")
+                        .clicked()
+                        {
+                            toggle_target = Some(DexOverlay::QuickPanel);
+                        }
+
+                        if dock_tray_icon_btn(
+                            ui,
+                            TrayGlyph::Wifi,
+                            current_overlay == DexOverlay::DeviceWifi,
+                            None,
+                            pal,
+                        )
+                        .on_hover_text("Multi-Device Manager & Wireless ADB")
+                        .clicked()
+                        {
+                            toggle_target = Some(DexOverlay::DeviceWifi);
+                        }
+
+                        if dock_tray_icon_btn(
+                            ui,
+                            TrayGlyph::Sms,
+                            current_overlay == DexOverlay::Messages,
+                            None,
+                            pal,
+                        )
+                        .on_hover_text("Messages (SMS)")
+                        .clicked()
+                        {
+                            toggle_target = Some(DexOverlay::Messages);
+                            if current_overlay != DexOverlay::Messages {
+                                if let Some(d) = ready_dev {
+                                    backend.send(WorkerCommand::RefreshSms(d.serial.clone()));
+                                }
+                            }
+                        }
+
+                        if dock_tray_icon_btn(
+                            ui,
+                            TrayGlyph::Phone,
+                            current_overlay == DexOverlay::Phone,
+                            None,
+                            pal,
+                        )
+                        .on_hover_text("Phone, Calls & Contacts")
+                        .clicked()
+                        {
+                            toggle_target = Some(DexOverlay::Phone);
+                            if current_overlay != DexOverlay::Phone {
+                                if let Some(d) = ready_dev {
+                                    backend.send(WorkerCommand::RefreshPhoneData(d.serial.clone()));
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        if go_home_desktop {
+            self.active_tab_id = None;
+            self.overlay = DexOverlay::None;
+        } else if let Some(tab_id) = focus_tab_id {
+            self.active_tab_id = Some(tab_id);
+            self.overlay = DexOverlay::None;
+        }
+        if let Some(target) = toggle_target {
+            self.toggle_overlay(target);
+        }
+    }
+
+    fn render_embedded_tab_workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let pad_x = 16.0;
+        let bar_h = 56.0;
+        let top_strip_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_x, rect.top() + 4.0),
+            Pos2::new(rect.right() - pad_x, rect.top() + 4.0 + bar_h),
+        );
+        let stage_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_x, top_strip_rect.bottom() + 8.0),
+            Pos2::new(rect.right() - pad_x, rect.bottom() - 8.0),
+        );
+
+        let active_tab = self
+            .active_tab_id
+            .and_then(|id| snap.embedded_tabs.iter().find(|t| t.id == id))
+            .or_else(|| snap.embedded_tabs.last())
+            .cloned();
+
+        let preset = active_preset(&snap.config);
+        let ready_serial = snap
+            .selected_device
+            .as_ref()
+            .filter(|d| d.state.is_ready())
+            .map(|d| d.serial.clone());
+        let backend = self.backend.clone();
+        let icon_textures = &self.icon_textures;
+        let mut next_active = self.active_tab_id;
+        let mut open_drawer = false;
+        let mut hide_tabs = false;
+        let mut close_tab_id: Option<u64> = None;
+        let mut pop_out_tab: Option<EmbeddedTabView> = None;
+        let mut resize_tab: Option<(EmbeddedTabView, WindowPreset)> = None;
+        let mut launch_pinned: Option<(String, String)> = None;
+
+        // Build pinned/favorite apps for the left half of the tablet-style App Group pill
+        let pinned_apps: Vec<&AndroidApp> = if !snap.config.pinned_packages.is_empty() {
+            snap.apps
+                .iter()
+                .filter(|a| snap.config.pinned_packages.contains(&a.package))
+                .take(5)
+                .collect()
+        } else {
+            let defaults = [
+                "com.google.android.youtube",
+                "com.android.chrome",
+                "com.brave.browser",
+                "com.whatsapp",
+                "com.android.settings",
+                "com.google.android.googlequicksearchbox",
+            ];
+            defaults
+                .iter()
+                .filter_map(|p| snap.apps.iter().find(|a| a.package == *p))
+                .take(5)
+                .collect()
+        };
+
+        // 1. Tablet-Style Floating Frosted App Group Pill (left/center) + Compact Format Pill (right)
+        let phone_asleep = snap.telemetry.screen_awake == Some(false);
+        let ctrl_w = 396.0_f32.min(top_strip_rect.width() * 0.48);
+        let ctrl_rect = Rect::from_min_max(
+            Pos2::new(top_strip_rect.right() - ctrl_w, top_strip_rect.top() + 8.0),
+            Pos2::new(top_strip_rect.right(), top_strip_rect.bottom() - 8.0),
+        );
+        let pill_zone = Rect::from_min_max(
+            top_strip_rect.min,
+            Pos2::new((ctrl_rect.left() - 12.0).max(top_strip_rect.left()), top_strip_rect.bottom()),
+        );
+
+        let icon_sz = 38.0;
+        let icon_gap = 8.0;
+        let left_cnt = pinned_apps.len();
+        let right_cnt = snap.embedded_tabs.len() + 1; // open tabs + '+' button
+        let divider_w = if left_cnt > 0 { 16.0 } else { 0.0 };
+        let total_icons = left_cnt + right_cnt;
+        let capsule_w = (24.0
+            + total_icons as f32 * icon_sz
+            + total_icons.saturating_sub(1) as f32 * icon_gap
+            + divider_w)
+            .min(pill_zone.width());
+        let capsule_rect = Rect::from_center_size(
+            Pos2::new(
+                (pill_zone.center().x).max(pill_zone.left() + capsule_w * 0.5),
+                pill_zone.center().y,
+            ),
+            Vec2::new(capsule_w, 52.0),
+        );
+
+        // Paint frosted tablet dock capsule
+        let capsule_bg = if pal.dark {
+            Color32::from_rgba_unmultiplied(150, 162, 184, 72)
+        } else {
+            Color32::from_rgba_unmultiplied(180, 186, 198, 175)
+        };
+        let capsule_cr = CornerRadius::same(24);
+        ui.painter().add(pal.shadow.as_shape(capsule_rect, capsule_cr));
+        ui.painter().rect_filled(capsule_rect, capsule_cr, capsule_bg);
+        ui.painter().rect_stroke(
+            capsule_rect,
+            capsule_cr,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+            egui::StrokeKind::Inside,
+        );
+
+        let cap_inner = capsule_rect.shrink2(Vec2::new(12.0, 6.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cap_inner), |ui| {
+            ui.set_clip_rect(cap_inner);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = icon_gap;
+
+                // Left group: Pinned / Favorite App Icons with live red notification badge
+                for app in &pinned_apps {
+                    let existing_tab = snap
+                        .embedded_tabs
+                        .iter()
+                        .find(|t| t.package.as_deref() == Some(app.package.as_str()));
+                    let is_active = existing_tab
+                        .is_some_and(|t| active_tab.as_ref().is_some_and(|a| a.id == t.id));
+                    let notif_count = snap
+                        .notifications
+                        .iter()
+                        .filter(|n| n.package == app.package)
+                        .count();
+
+                    let resp = app_group_icon_slot(
+                        icon_textures,
+                        ui,
+                        &app.package,
+                        &app.label,
+                        icon_sz,
+                        is_active,
+                        existing_tab.is_some(),
+                        notif_count,
+                        pal,
+                    )
+                    .on_hover_text(&app.label);
+
+                    if resp.clicked() {
+                        if let Some(t) = existing_tab {
+                            next_active = Some(t.id);
+                        } else {
+                            launch_pinned = Some((app.package.clone(), app.label.clone()));
+                        }
+                    }
+                    if resp.middle_clicked() {
+                        if let Some(t) = existing_tab {
+                            close_tab_id = Some(t.id);
+                        }
+                    }
+                }
+
+                // Vertical divider (just like the tablet dock!)
+                if !pinned_apps.is_empty() {
+                    let (div_r, _) =
+                        ui.allocate_exact_size(Vec2::new(8.0, 30.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(div_r.center().x, div_r.top() + 2.0),
+                            Pos2::new(div_r.center().x, div_r.bottom() - 2.0),
+                        ],
+                        Stroke::new(
+                            1.5,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+                        ),
+                    );
+                }
+
+                // Right group: Open Running Apps (real icons, active highlight, right-click Close)
+                for tab in &snap.embedded_tabs {
+                    let is_active = active_tab.as_ref().is_some_and(|a| a.id == tab.id);
+                    let pkg = tab.package.as_deref().unwrap_or("desktop");
+                    let notif_count = snap
+                        .notifications
+                        .iter()
+                        .filter(|n| n.package == pkg)
+                        .count();
+
+                    let resp = app_group_icon_slot(
+                        icon_textures,
+                        ui,
+                        pkg,
+                        &tab.title,
+                        icon_sz,
+                        is_active,
+                        true,
+                        notif_count,
+                        pal,
+                    )
+                    .on_hover_text(format!("{} (Right-click or middle-click to close)", tab.title));
+
+                    if resp.clicked() {
+                        next_active = Some(tab.id);
+                    }
+                    if resp.middle_clicked() {
+                        close_tab_id = Some(tab.id);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Close App").clicked() {
+                            close_tab_id = Some(tab.id);
+                            ui.close();
+                        }
+                        if tab.package.is_some() && ui.button("Pop Out to Window").clicked() {
+                            pop_out_tab = Some(tab.clone());
+                            ui.close();
+                        }
+                    });
+                }
+
+                // '+' button to open App Drawer and add another app to the group
+                let (plus_r, plus_resp) =
+                    ui.allocate_exact_size(Vec2::splat(icon_sz), Sense::click());
+                let pbg = if plus_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 85)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 48)
+                };
+                ui.painter()
+                    .rect_filled(plus_r, CornerRadius::same(11), pbg);
+                ui.painter().text(
+                    plus_r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "+",
+                    egui::FontId::proportional(20.0),
+                    if pal.dark { Color32::WHITE } else { Color32::from_rgb(30, 41, 59) },
+                );
+                if plus_resp.on_hover_text("Open another app").clicked() {
+                    open_drawer = true;
+                }
+            });
+        });
+
+        // Right-side compact Format & Window controls pill
+        ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl_rect), |ui| {
+            let cr = CornerRadius::same(16);
+            ui.painter().rect_filled(ctrl_rect, cr, pal.glass_bg);
+            ui.painter()
+                .rect_stroke(ctrl_rect, cr, pal.glass_stroke, egui::StrokeKind::Inside);
+            let ci = ctrl_rect.shrink2(Vec2::new(8.0, 4.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(ci), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if let Some(tab) = &active_tab {
+                        if ui
+                            .add(segment_pill("×", false, pal))
+                            .on_hover_text("Close active app")
+                            .clicked()
+                        {
+                            close_tab_id = Some(tab.id);
+                        }
+                        if ui
+                            .add(segment_pill("Desktop", false, pal))
+                            .on_hover_text("Return to desktop (apps stay running)")
+                            .clicked()
+                        {
+                            hide_tabs = true;
+                        }
+                        if let Some(serial) = &ready_serial {
+                            if ui
+                                .add(segment_pill(
+                                    if phone_asleep { "Wake" } else { "Phone Off" },
+                                    phone_asleep,
+                                    pal,
+                                ))
+                                .on_hover_text(if phone_asleep {
+                                    "Wake phone screen so virtual display resumes"
+                                } else {
+                                    "Turn off physical phone OLED/LCD while keeping Android Desk live"
+                                })
+                                .clicked()
+                            {
+                                if phone_asleep {
+                                    backend.send(WorkerCommand::WakeDevice {
+                                        serial: serial.clone(),
+                                        keep_phone_screen_off: false,
+                                    });
+                                } else {
+                                    tab.send_control(EmbeddedControl::SetDisplayPower(false));
+                                }
+                            }
+                        }
+                        let formats = [
+                            (
+                                "Land",
+                                WindowPreset {
+                                    id: "desktop_hd".into(),
+                                    name: "Landscape HD".into(),
+                                    width: 1280,
+                                    height: 720,
+                                    dpi: 180,
+                                    builtin: true,
+                                },
+                            ),
+                            (
+                                "Mid",
+                                WindowPreset {
+                                    id: "compact".into(),
+                                    name: "Compact".into(),
+                                    width: 900,
+                                    height: 700,
+                                    dpi: 200,
+                                    builtin: true,
+                                },
+                            ),
+                            (
+                                "Port",
+                                WindowPreset {
+                                    id: "phone".into(),
+                                    name: "Phone Portrait".into(),
+                                    width: 540,
+                                    height: 960,
+                                    dpi: 220,
+                                    builtin: true,
+                                },
+                            ),
+                        ];
+                        for (lbl, fmt) in formats {
+                            let is_fmt = tab.preset_summary.starts_with(&format!(
+                                "{}x{}",
+                                fmt.width, fmt.height
+                            ));
+                            if ui
+                                .add(segment_pill(lbl, is_fmt, pal))
+                                .on_hover_text(format!("Switch to {} ({})", fmt.name, fmt.summary()))
+                                .clicked()
+                                && !is_fmt
+                            {
+                                resize_tab = Some((tab.clone(), fmt));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+        if let Some((pkg, label)) = launch_pinned {
+            if let Some(serial) = ready_serial {
+                backend.send(WorkerCommand::LaunchEmbeddedTab {
+                    serial,
+                    package: Some(pkg),
+                    title: label,
+                    preset: preset.clone(),
+                });
+            }
+        }
+        if let Some((tab, new_preset)) = resize_tab {
+            backend.send(WorkerCommand::ResizeEmbeddedTab {
+                id: tab.id,
+                serial: tab.serial,
+                package: tab.package,
+                title: tab.title,
+                preset: new_preset,
+            });
+        }
+
+        if let Some(id) = close_tab_id {
+            backend.send(WorkerCommand::CloseEmbeddedTab(id));
+        }
+        if let Some(tab) = pop_out_tab {
+            if let Some(pkg) = &tab.package {
+                backend.send(WorkerCommand::LaunchAppWindow {
+                    serial: tab.serial.clone(),
+                    package: pkg.clone(),
+                    app_label: tab.title.clone(),
+                    preset,
+                });
+                backend.send(WorkerCommand::CloseEmbeddedTab(tab.id));
+            }
+        }
+        if open_drawer {
+            self.overlay = DexOverlay::AppDrawer;
+        } else if hide_tabs {
+            self.active_tab_id = None;
+            return;
+        } else {
+            self.active_tab_id = next_active;
+        }
+
+        // 2. Active Embedded Android Display Stage
+        let Some(tab) = active_tab else {
+            return;
+        };
+
+        // Upload newest decoded H.264 frame to GPU texture if sequence changed
+        let latest_dims = if let Ok(guard) = tab.frame.lock() {
+            if let Some(frame) = guard.as_ref() {
+                let need_upload = self
+                    .tab_textures
+                    .get(&tab.id)
+                    .is_none_or(|(seq, _)| *seq != frame.seq);
+                if need_upload {
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [frame.width, frame.height],
+                        &frame.rgba,
+                    );
+                    if let Some((seq_slot, tex)) = self.tab_textures.get_mut(&tab.id) {
+                        tex.set(img, TextureOptions::LINEAR);
+                        *seq_slot = frame.seq;
+                    } else {
+                        let tex = ctx.load_texture(
+                            format!("tab_video:{}", tab.id),
+                            img,
+                            TextureOptions::LINEAR,
+                        );
+                        self.tab_textures.insert(tab.id, (frame.seq, tex));
+                    }
+                }
+                Some((frame.width as u32, frame.height as u32))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let status = tab
+            .status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or(TabStatus::Connecting);
+        let device_ready = snap
+            .selected_device
+            .as_ref()
+            .is_some_and(|d| d.state.is_ready());
+        let stream_dead =
+            !device_ready || matches!(status, TabStatus::Closed | TabStatus::Error(_));
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
+            let avail = stage_rect.shrink(6.0);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(avail), |ui| {
+                let Some((vid_w, vid_h)) = latest_dims else {
+                    let cr = CornerRadius::same(18);
+                    ui.painter().add(pal.shadow.as_shape(stage_rect, cr));
+                    ui.painter().rect_filled(stage_rect, cr, pal.glass_bg);
+                    ui.painter().rect_stroke(
+                        stage_rect,
+                        cr,
+                        pal.glass_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(avail.height() * 0.30);
+                            if !device_ready {
+                                ui.label(
+                                    RichText::new("Phone is turned off or disconnected")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Power on or reconnect your phone via USB or Wi-Fi.")
+                                        .size(12.5)
+                                        .color(pal.muted),
+                                );
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(header_action_pill("Scan / Reconnect", true, pal))
+                                        .clicked()
+                                    {
+                                        backend.send(WorkerCommand::RefreshDevices);
+                                    }
+                                    if ui
+                                        .add(header_action_pill("Close App", false, pal))
+                                        .clicked()
+                                    {
+                                        backend.send(WorkerCommand::CloseEmbeddedTab(tab.id));
+                                    }
+                                });
+                            } else {
+                                match &status {
+                                    TabStatus::Connecting | TabStatus::Streaming { .. } => {
+                                        ui.spinner();
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Starting {} ({})...",
+                                                tab.title, tab.preset_summary
+                                            ))
+                                            .size(14.5)
+                                            .color(pal.text),
+                                        );
+                                    }
+                                    TabStatus::Error(err) => {
+                                        ui.label(
+                                            RichText::new(format!("Stream error: {err}"))
+                                                .size(14.0)
+                                                .color(pal.err),
+                                        );
+                                        ui.add_space(10.0);
+                                        if ui
+                                            .add(header_action_pill("Reconnect", true, pal))
+                                            .clicked()
+                                        {
+                                            backend.send(WorkerCommand::RefreshDevices);
+                                        }
+                                    }
+                                    TabStatus::Closed => {
+                                        ui.label(
+                                            RichText::new("App display closed.")
+                                                .size(14.0)
+                                                .color(pal.muted),
+                                        );
+                                        ui.add_space(10.0);
+                                        if ui
+                                            .add(header_action_pill("Close Tab", false, pal))
+                                            .clicked()
+                                        {
+                                            backend.send(WorkerCommand::CloseEmbeddedTab(tab.id));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    return;
+                };
+
+                if let Some((_, tex)) = self.tab_textures.get(&tab.id) {
+                    let aspect = vid_w as f32 / (vid_h.max(1) as f32);
+                    let mut draw_w = avail.width();
+                    let mut draw_h = draw_w / aspect;
+                    if draw_h > avail.height() {
+                        draw_h = avail.height();
+                        draw_w = draw_h * aspect;
+                    }
+                    let vid_rect =
+                        Rect::from_center_size(avail.center(), Vec2::new(draw_w, draw_h));
+                    // Sleek device-fitted bezel around the actual app aspect ratio (no giant black sidebars!)
+                    let bezel = vid_rect.expand(6.0);
+                    let cr = CornerRadius::same(16);
+                    ui.painter().add(pal.shadow.as_shape(bezel, cr));
+                    ui.painter().rect_filled(
+                        bezel,
+                        cr,
+                        Color32::from_rgb(12, 16, 26),
+                    );
+                    ui.painter()
+                        .rect_stroke(bezel, cr, pal.glass_stroke, egui::StrokeKind::Inside);
+
+                    ui.painter().image(
+                        tex.id(),
+                        vid_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+
+                    // Interactive mouse + touch + scroll + keyboard input when no foreground modal is covering
+                    // and the device stream is alive (Android Desk stays active even with phone screen off).
+                    if self.overlay == DexOverlay::None && !stream_dead {
+                        let resp = ui.interact(
+                            vid_rect,
+                            egui::Id::new(("tab_canvas", tab.id)),
+                            Sense::click_and_drag(),
+                        );
+
+                        let map_pt = |p: Pos2| -> (i32, i32) {
+                            let nx = ((p.x - vid_rect.left()) / vid_rect.width()).clamp(0.0, 1.0);
+                            let ny = ((p.y - vid_rect.top()) / vid_rect.height()).clamp(0.0, 1.0);
+                            (
+                                (nx * vid_w as f32) as i32,
+                                (ny * vid_h as f32) as i32,
+                            )
+                        };
+
+                        if resp.secondary_clicked() {
+                            tab.send_control(EmbeddedControl::BackOrScreenOn);
+                        }
+
+                        let (pressed, down, released, pos, scroll_delta) = ctx.input(|i| {
+                            (
+                                i.pointer.primary_pressed(),
+                                i.pointer.primary_down(),
+                                i.pointer.primary_released(),
+                                i.pointer.interact_pos(),
+                                i.smooth_scroll_delta,
+                            )
+                        });
+
+                        if let Some(p) = pos {
+                            if pressed && vid_rect.contains(p) {
+                                self.pointer_down_tab = Some(tab.id);
+                                let (ax, ay) = map_pt(p);
+                                tab.send_control(EmbeddedControl::Touch {
+                                    action: 0,
+                                    x: ax,
+                                    y: ay,
+                                    width: vid_w as u16,
+                                    height: vid_h as u16,
+                                });
+                            } else if down && self.pointer_down_tab == Some(tab.id) {
+                                let (ax, ay) = map_pt(p);
+                                tab.send_control(EmbeddedControl::Touch {
+                                    action: 2,
+                                    x: ax,
+                                    y: ay,
+                                    width: vid_w as u16,
+                                    height: vid_h as u16,
+                                });
+                            } else if released && self.pointer_down_tab == Some(tab.id) {
+                                self.pointer_down_tab = None;
+                                let (ax, ay) = map_pt(p);
+                                tab.send_control(EmbeddedControl::Touch {
+                                    action: 1,
+                                    x: ax,
+                                    y: ay,
+                                    width: vid_w as u16,
+                                    height: vid_h as u16,
+                                });
+                            }
+
+                            if vid_rect.contains(p)
+                                && (scroll_delta.x.abs() > 0.5 || scroll_delta.y.abs() > 0.5)
+                            {
+                                let (ax, ay) = map_pt(p);
+                                let hs =
+                                    ((scroll_delta.x / 120.0).clamp(-1.0, 1.0) * 16384.0) as i16;
+                                let vs =
+                                    ((scroll_delta.y / 120.0).clamp(-1.0, 1.0) * 16384.0) as i16;
+                                tab.send_control(EmbeddedControl::Scroll {
+                                    x: ax,
+                                    y: ay,
+                                    width: vid_w as u16,
+                                    height: vid_h as u16,
+                                    hscroll: hs,
+                                    vscroll: vs,
+                                });
+                            }
+                        } else if released && self.pointer_down_tab == Some(tab.id) {
+                            self.pointer_down_tab = None;
+                        }
+
+                        ctx.input(|i| {
+                            for ev in &i.events {
+                                match ev {
+                                    egui::Event::Text(text) if !text.is_empty() => {
+                                        tab.send_control(EmbeddedControl::Text(text.clone()));
+                                    }
+                                    egui::Event::Key {
+                                        key,
+                                        pressed: true,
+                                        modifiers,
+                                        ..
+                                    } if !modifiers.ctrl && !modifiers.command => {
+                                        let kc = match key {
+                                            egui::Key::Backspace => Some(67),
+                                            egui::Key::Enter => Some(66),
+                                            egui::Key::Tab => Some(61),
+                                            egui::Key::ArrowUp => Some(19),
+                                            egui::Key::ArrowDown => Some(20),
+                                            egui::Key::ArrowLeft => Some(21),
+                                            egui::Key::ArrowRight => Some(22),
+                                            egui::Key::Delete => Some(112),
+                                            _ => None,
+                                        };
+                                        if let Some(keycode) = kc {
+                                            tab.send_control(EmbeddedControl::Keycode { keycode });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+
+                    // Overlay card only when USB/Wi-Fi actually disconnects or stream stops.
+                    // (When the phone screen simply turns off, the background keep-alive automatically
+                    // wakes Android and darkens only the physical phone panel so Desk keeps running!)
+                    if self.overlay == DexOverlay::None && stream_dead {
+                        ui.painter().rect_filled(
+                            vid_rect,
+                            CornerRadius::same(12),
+                            Color32::from_rgba_unmultiplied(10, 14, 24, 190),
+                        );
+                        let card_w = 390.0_f32.min(vid_rect.width() - 24.0).max(240.0);
+                        let card_h = 148.0_f32;
+                        let card_rect =
+                            Rect::from_center_size(vid_rect.center(), Vec2::new(card_w, card_h));
+                        let ccr = CornerRadius::same(18);
+                        ui.painter().add(pal.shadow.as_shape(card_rect, ccr));
+                        ui.painter().rect_filled(card_rect, ccr, pal.glass_bg);
+                        ui.painter().rect_stroke(
+                            card_rect,
+                            ccr,
+                            pal.glass_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let inner_c = card_rect.shrink(16.0);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_c), |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Phone disconnected or powered off")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Turn on or reconnect your phone via USB or Wi-Fi.",
+                                    )
+                                    .size(12.0)
+                                    .color(pal.muted),
+                                );
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(header_action_pill("Scan / Reconnect", true, pal))
+                                        .clicked()
+                                    {
+                                        backend.send(WorkerCommand::RefreshDevices);
+                                    }
+                                    if ui
+                                        .add(header_action_pill("Close App", false, pal))
+                                        .clicked()
+                                    {
+                                        backend.send(WorkerCommand::CloseEmbeddedTab(tab.id));
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_desktop_surface(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let preset = active_preset(&snap.config);
+
+        // Ambient One UI 7 minimal desktop clock + Media Card + Quick Search Widgets (right side)
+        if self.overlay == DexOverlay::None {
+            let now = jiff::ZonedDateTime::now();
+            let col_w = 356.0_f32.min((rect.width() * 0.42).max(260.0));
+            let col_x = rect.right() - col_w - 24.0;
+            let clock_rect = Rect::from_min_size(
+                Pos2::new(col_x, rect.top() + 20.0),
+                Vec2::new(col_w, 92.0),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(clock_rect), |ui| {
+                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                    ui.label(
+                        RichText::new(now.strftime("%H:%M").to_string())
+                            .size(52.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new(now.strftime("%A, %B %d").to_string())
+                            .size(14.0)
+                            .color(pal.muted),
+                    );
+                });
+            });
+
+            if snap.config.show_desktop_widgets {
+                let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+                let widgets_rect = Rect::from_min_max(
+                    Pos2::new(col_x, clock_rect.bottom() + 14.0),
+                    Pos2::new(rect.right() - 24.0, rect.bottom() - 16.0),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(widgets_rect), |ui| {
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        // 1. Sleek Floating Desktop Media Player Card (Screenshot 2 style)
+                        let media_bg = Color32::from_rgba_unmultiplied(15, 18, 28, 236);
+                        Frame::new()
+                            .fill(media_bg)
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                            ))
+                            .corner_radius(CornerRadius::same(22))
+                            .shadow(pal.shadow)
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width((col_w - 28.0).max(220.0));
+                                ui.horizontal(|ui| {
+                                    // Rounded app/album square art
+                                    let art_pkg = if snap.media.package.is_empty() {
+                                        "com.spotify.music"
+                                    } else {
+                                        snap.media.package.as_str()
+                                    };
+                                    let art_lbl = if snap.media.title.is_empty() {
+                                        "Media"
+                                    } else {
+                                        snap.media.title.as_str()
+                                    };
+                                    self.draw_app_icon(ui, art_pkg, art_lbl, 76.0, 16);
+                                    ui.add_space(12.0);
+                                    ui.vertical(|ui| {
+                                        let title = if snap.media.title.is_empty() {
+                                            "No Media Playing"
+                                        } else {
+                                            snap.media.title.as_str()
+                                        };
+                                        ui.label(
+                                            RichText::new(truncate_str(title, 26))
+                                                .size(14.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        );
+                                        let sub = if !snap.media.artist.is_empty() {
+                                            snap.media.artist.as_str()
+                                        } else if !snap.media.package.is_empty() {
+                                            snap.media.package.as_str()
+                                        } else {
+                                            "Play music or video on phone"
+                                        };
+                                        ui.label(
+                                            RichText::new(truncate_str(sub, 30))
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(176, 184, 204)),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.add_enabled_ui(ready_dev.is_some(), |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 12.0;
+                                                if media_ctrl_btn(ui, MediaGlyph::Prev, false)
+                                                    .on_hover_text("Previous")
+                                                    .clicked()
+                                                {
+                                                    if let Some(d) = ready_dev {
+                                                        self.backend.send(WorkerCommand::SendKey {
+                                                            serial: d.serial.clone(),
+                                                            action: DeviceKeyAction::MediaPrev,
+                                                        });
+                                                    }
+                                                }
+                                                let play_glyph = if snap.media.playing {
+                                                    MediaGlyph::Pause
+                                                } else {
+                                                    MediaGlyph::Play
+                                                };
+                                                if media_ctrl_btn(ui, play_glyph, true)
+                                                    .on_hover_text("Play / Pause")
+                                                    .clicked()
+                                                {
+                                                    if let Some(d) = ready_dev {
+                                                        self.backend.send(WorkerCommand::SendKey {
+                                                            serial: d.serial.clone(),
+                                                            action: DeviceKeyAction::MediaPlayPause,
+                                                        });
+                                                    }
+                                                }
+                                                if media_ctrl_btn(ui, MediaGlyph::Next, false)
+                                                    .on_hover_text("Next")
+                                                    .clicked()
+                                                {
+                                                    if let Some(d) = ready_dev {
+                                                        self.backend.send(WorkerCommand::SendKey {
+                                                            serial: d.serial.clone(),
+                                                            action: DeviceKeyAction::MediaNext,
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
+                                });
+                            });
+
+                        ui.add_space(12.0);
+
+                        // 2. Floating Desktop Quick Search Pills (Google + Perplexity AI)
+                        let pill_fill = if pal.dark {
+                            Color32::from_rgba_unmultiplied(36, 44, 62, 224)
+                        } else {
+                            Color32::from_rgba_unmultiplied(84, 92, 108, 215)
+                        };
+
+                        // Search Google pill
+                        Frame::new()
+                            .fill(pill_fill)
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                            ))
+                            .corner_radius(CornerRadius::same(22))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((col_w - 24.0).max(220.0));
+                                ui.horizontal(|ui| {
+                                    // Colorful Google 'G' circle badge
+                                    let (gr, _) =
+                                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        gr.center(),
+                                        11.5,
+                                        Color32::WHITE,
+                                    );
+                                    ui.painter().text(
+                                        gr.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "G",
+                                        egui::FontId::proportional(14.5),
+                                        Color32::from_rgb(66, 133, 244),
+                                    );
+                                    ui.add_space(4.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.google_query)
+                                            .frame(Frame::NONE)
+                                            .text_color(Color32::WHITE)
+                                            .desired_width((col_w - 108.0).max(120.0))
+                                            .hint_text(
+                                                RichText::new("Search Google")
+                                                    .color(Color32::from_rgb(198, 206, 222)),
+                                            ),
+                                    );
+                                    let submit = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let mut trigger_search = submit;
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (mr, mresp) = ui.allocate_exact_size(
+                                            Vec2::splat(24.0),
+                                            Sense::click(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            mr.center(),
+                                            11.5,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                                        );
+                                        ui.painter().text(
+                                            mr.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "→",
+                                            egui::FontId::proportional(13.0),
+                                            Color32::WHITE,
+                                        );
+                                        if mresp.clicked() {
+                                            trigger_search = true;
+                                        }
+                                    });
+                                    if trigger_search && !self.google_query.trim().is_empty() {
+                                        if let Some(d) = ready_dev {
+                                            let q = self.google_query.trim().to_string();
+                                            self.backend.send(WorkerCommand::SearchGoogleOnPhone {
+                                                serial: d.serial.clone(),
+                                                query: q,
+                                                launch_mode: snap.config.launch_mode,
+                                                preset: preset.clone(),
+                                            });
+                                            self.google_query.clear();
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                });
+            }
+        }
+
+        // Left-aligned desktop shortcut columns (pinned or top quick apps)
+        let shortcuts_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 24.0, rect.top() + 18.0),
+            Pos2::new(rect.right() - 290.0, rect.bottom() - 16.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(shortcuts_rect), |ui| {
+            let desktop_apps: Vec<&AndroidApp> = if !snap.config.pinned_packages.is_empty() {
+                snap.apps
+                    .iter()
+                    .filter(|a| snap.config.pinned_packages.contains(&a.package))
+                    .collect()
+            } else {
+                let preferred = [
+                    "com.google.android.youtube",
+                    "com.android.chrome",
+                    "com.brave.browser",
+                    "com.google.android.gm",
+                    "com.google.android.apps.maps",
+                    "com.whatsapp",
+                    "org.telegram.messenger",
+                    "com.android.settings",
+                    "com.transsion.calculator",
+                    "com.hafij.apphub",
+                ];
+                let mut picked: Vec<&AndroidApp> = preferred
+                    .iter()
+                    .filter_map(|p| snap.apps.iter().find(|a| a.package == *p))
+                    .collect();
+                if picked.len() < 8 {
+                    for app in &snap.apps {
+                        if picked.len() >= 10 {
+                            break;
+                        }
+                        if !picked.iter().any(|x| x.package == app.package) {
+                            picked.push(app);
+                        }
+                    }
+                }
+                picked
+            };
+
+            if desktop_apps.is_empty() {
+                return;
+            }
+
+            let tile_size = Vec2::new(92.0, 98.0);
+            let max_rows = ((shortcuts_rect.height() / (tile_size.y + 8.0)).floor() as usize)
+                .clamp(1, 6);
+
+            ui.horizontal_top(|ui| {
+                for col in desktop_apps.chunks(max_rows) {
+                    ui.vertical(|ui| {
+                        for app in col {
+                            self.render_icon_tile(
+                                ui,
+                                app,
+                                snap,
+                                &preset,
+                                pal,
+                                tile_size,
+                                52.0,
+                                true,
+                            );
+                            ui.add_space(6.0);
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+            });
+        });
+
+        // Bottom-right active windows overview card (when windows are running and no overlay is open)
+        if !snap.windows.is_empty() && self.overlay == DexOverlay::None {
+            let win_w = 310.0;
+            let win_h = (52.0 + snap.windows.len() as f32 * 44.0).min(230.0);
+            let win_rect = Rect::from_min_size(
+                Pos2::new(rect.right() - win_w - 22.0, rect.bottom() - win_h - 14.0),
+                Vec2::new(win_w, win_h),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(win_rect), |ui| {
+                Frame::new()
+                    .fill(pal.glass_bg)
+                    .stroke(pal.glass_stroke)
+                    .corner_radius(CornerRadius::same(18))
+                    .shadow(pal.shadow)
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        let backend = self.backend.clone();
+                        egui::Sides::new().show(
+                            ui,
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Active Windows ({})",
+                                        snap.windows.len()
+                                    ))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(pal.text),
+                                );
+                            },
+                            |ui| {
+                                if ui.small_button("Close All").clicked() {
+                                    backend.send(WorkerCommand::StopAllWindows);
+                                }
+                            },
+                        );
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for w in &snap.windows {
+                                let short = w.title.trim_start_matches("Android Desk · ");
+                                let pkg = match &w.mode {
+                                    WindowMode::AppWindow { package, .. } => package.as_str(),
+                                    _ => "desktop",
+                                };
+                                ui.horizontal(|ui| {
+                                    self.draw_app_icon(ui, pkg, short, 26.0, 7);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.label(
+                                            RichText::new(truncate_str(short, 20))
+                                                .size(12.5)
+                                                .strong()
+                                                .color(pal.text),
+                                        )
+                                        .on_hover_text(w.mode.detail());
+                                        let secs = w.started_at.elapsed().as_secs();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {:02}:{:02}",
+                                                w.mode.kind_badge(),
+                                                secs / 60,
+                                                secs % 60
+                                            ))
+                                            .size(10.5)
+                                            .color(pal.muted),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            self.backend.send(WorkerCommand::StopWindow(w.id));
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    });
+            });
+        }
+    }
+
+    fn render_app_drawer_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        work_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let drawer_w = (work_rect.width() * 0.88).clamp(680.0, 1100.0);
+        let drawer_h = (work_rect.height() * 0.92).clamp(400.0, 680.0);
+        let pos = Pos2::new(
+            work_rect.center().x - drawer_w * 0.5,
+            work_rect.center().y - drawer_h * 0.5,
+        );
+
+        let presets = all_presets(&snap.config);
+        let current_preset = active_preset(&snap.config);
+        let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+
+        let drawer_rect = Rect::from_min_size(pos, Vec2::new(drawer_w, drawer_h));
+        show_glass_area(
+            ctx,
+            "dex_app_drawer",
+            egui::Order::Middle,
+            drawer_rect,
+            24,
+            20.0,
+            pal,
+            |ui| {
+
+                        // Row 1: Search bar + filter pills (left) & close button (right)
+                        let backend = self.backend.clone();
+                        let (left_cfg, close_drawer) = egui::Sides::new().shrink_left().show(
+                            ui,
+                            |ui| {
+                                let mut updated_cfg: Option<PersistedConfig> = None;
+
+                                // Sleek pill search box
+                                Frame::new()
+                                    .fill(pal.pill_bg)
+                                    .stroke(pal.glass_stroke)
+                                    .corner_radius(CornerRadius::same(16))
+                                    .inner_margin(Margin::symmetric(12, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            paint_search_glyph(ui, pal.muted);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.search)
+                                                    .frame(Frame::NONE)
+                                                    .desired_width(220.0)
+                                                    .hint_text("Search apps..."),
+                                            );
+                                        });
+                                    });
+
+                                ui.add_space(6.0);
+
+                                if ui
+                                    .add(segment_pill(
+                                        "All",
+                                        self.app_filter == AppFilter::All,
+                                        pal,
+                                    ))
+                                    .clicked()
+                                {
+                                    self.app_filter = AppFilter::All;
+                                }
+                                if ui
+                                    .add(segment_pill(
+                                        &format!("Pinned ({})", snap.config.pinned_packages.len()),
+                                        self.app_filter == AppFilter::Pinned,
+                                        pal,
+                                    ))
+                                    .clicked()
+                                {
+                                    self.app_filter = AppFilter::Pinned;
+                                }
+                                if ui
+                                    .add(segment_pill("System", snap.config.show_system_apps, pal))
+                                    .clicked()
+                                {
+                                    let mut cfg = snap.config.clone();
+                                    cfg.show_system_apps = !cfg.show_system_apps;
+                                    if let Some(dev) = ready_dev {
+                                        backend.send(WorkerCommand::RefreshApps {
+                                            serial: dev.serial.clone(),
+                                            include_system: cfg.show_system_apps,
+                                        });
+                                    }
+                                    updated_cfg = Some(cfg);
+                                }
+
+                                if snap.icons_loading {
+                                    ui.add_space(6.0);
+                                    ui.spinner();
+                                }
+
+                                updated_cfg
+                            },
+                            |ui| {
+                                // Window Size Quick Preset Chips
+                                let mut close = false;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×").size(15.0).color(pal.muted),
+                                        )
+                                        .min_size(Vec2::splat(28.0))
+                                        .corner_radius(CornerRadius::same(14))
+                                        .fill(pal.pill_bg),
+                                    )
+                                    .on_hover_text("Close drawer (Esc)")
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                                close
+                            },
+                        );
+
+                        if close_drawer {
+                            self.overlay = DexOverlay::None;
+                        }
+                        if let Some(cfg) = left_cfg {
+                            self.save_config(cfg);
+                        }
+
+                        ui.add_space(10.0);
+
+                        // Row 2: Open Mode Toggle (Standalone vs Tabbed) + Window Size Preset Chips
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Open as:").size(11.5).color(pal.muted));
+                            for mode in [LaunchMode::Standalone, LaunchMode::Tabbed] {
+                                let short = match mode {
+                                    LaunchMode::Standalone => "Standalone",
+                                    LaunchMode::Tabbed => "App Group",
+                                };
+                                if ui
+                                    .add(segment_pill(short, snap.config.launch_mode == mode, pal))
+                                    .clicked()
+                                {
+                                    let mut cfg = snap.config.clone();
+                                    cfg.launch_mode = mode;
+                                    self.save_config(cfg);
+                                }
+                            }
+
+                            ui.separator();
+                            ui.label(RichText::new("Size:").size(11.5).color(pal.muted));
+                            for p in &presets {
+                                let selected = p.id == current_preset.id;
+                                let short = match p.id.as_str() {
+                                    "phone" => "Phone 540×960".to_string(),
+                                    "compact" => "Compact 900×700".to_string(),
+                                    "desktop_hd" => "HD 1280×720".to_string(),
+                                    "tablet" => "Tablet 1600×1000".to_string(),
+                                    "desktop_fhd" => "FHD 1920×1080".to_string(),
+                                    _ => format!("{} {}×{}", p.name, p.width, p.height),
+                                };
+                                if ui.add(segment_pill(&short, selected, pal)).clicked() {
+                                    let mut cfg = snap.config.clone();
+                                    cfg.default_preset_id = p.id.clone();
+                                    self.save_config(cfg);
+                                }
+                            }
+                        });
+
+                        ui.add_space(12.0);
+
+                        if ready_dev.is_none() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(70.0);
+                                ui.label(
+                                    RichText::new("Connect Your Android Phone")
+                                        .size(19.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Plug in via USB debugging or pair over Wireless ADB.")
+                                        .size(13.0)
+                                        .color(pal.muted),
+                                );
+                                ui.add_space(16.0);
+                                if ui
+                                    .add(header_action_pill("Open Wi-Fi & ADB Setup", true, pal))
+                                    .clicked()
+                                {
+                                    self.overlay = DexOverlay::DeviceWifi;
+                                }
+                            });
+                            return;
+                        }
+
+                        if snap.apps_loading && snap.apps.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(80.0);
+                                ui.spinner();
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Loading apps and icons...")
+                                        .size(13.0)
+                                        .color(pal.muted),
+                                );
+                            });
+                            return;
+                        }
+
+                        let query = self.search.trim().to_lowercase();
+                        let mut filtered: Vec<&AndroidApp> = snap
+                            .apps
+                            .iter()
+                            .filter(|a| {
+                                if self.app_filter == AppFilter::Pinned
+                                    && !snap.config.pinned_packages.contains(&a.package)
+                                {
+                                    return false;
+                                }
+                                if query.is_empty() {
+                                    true
+                                } else {
+                                    a.label.to_lowercase().contains(&query)
+                                        || a.package.to_lowercase().contains(&query)
+                                }
+                            })
+                            .collect();
+
+                        filtered.sort_by(|a, b| {
+                            let ap = snap.config.pinned_packages.contains(&a.package);
+                            let bp = snap.config.pinned_packages.contains(&b.package);
+                            bp.cmp(&ap)
+                                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+                        });
+
+                        if filtered.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(60.0);
+                                ui.label(RichText::new("No matching apps.").color(pal.muted));
+                            });
+                            return;
+                        }
+
+                        let grid_w = ui.available_width() - 10.0;
+                        let tile_w = 110.0;
+                        let tile_h = 108.0;
+                        let gap = 10.0;
+                        let cols = ((grid_w + gap) / (tile_w + gap)).floor().max(4.0) as usize;
+
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for row in filtered.chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for app in row {
+                                            self.render_icon_tile(
+                                                ui,
+                                                app,
+                                                snap,
+                                                &current_preset,
+                                                pal,
+                                                Vec2::new(tile_w, tile_h),
+                                                58.0,
+                                                false,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                }
+                            });
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_icon_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        app: &AndroidApp,
+        snap: &UiSnapshot,
+        preset: &WindowPreset,
+        pal: &DexPalette,
+        tile_size: Vec2,
+        icon_px: f32,
+        on_desktop: bool,
+    ) {
+        let is_pinned = snap.config.pinned_packages.contains(&app.package);
+        let ready_serial = snap
+            .selected_device
+            .as_ref()
+            .filter(|d| d.state.is_ready())
+            .map(|d| d.serial.clone());
+
+        let (rect, resp) = ui.allocate_exact_size(tile_size, Sense::click());
+
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(16), pal.pill_hover);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(16),
+                pal.glass_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                ui.add_space(8.0);
+                self.draw_app_icon(ui, &app.package, &app.label, icon_px, 16);
+                ui.add_space(6.0);
+                let label_color = if on_desktop && pal.dark {
+                    Color32::WHITE
+                } else {
+                    pal.text
+                };
+                ui.label(
+                    RichText::new(truncate_str(&app.label, 14))
+                        .size(12.0)
+                        .color(label_color),
+                );
+            });
+        });
+
+        if is_pinned && !on_desktop {
+            ui.painter().circle_filled(
+                Pos2::new(rect.right() - 12.0, rect.top() + 12.0),
+                3.8,
+                pal.accent,
+            );
+        }
+
+        let resp = resp.on_hover_text(format!(
+            "{}\n{}\nClick: Open as {} ({}×{}) · Right-click: Options",
+            app.label,
+            app.package,
+            snap.config.launch_mode.label(),
+            preset.width,
+            preset.height
+        ));
+
+        if resp.clicked() {
+            if let Some(serial) = &ready_serial {
+                self.launch_app(
+                    serial,
+                    &app.package,
+                    &app.label,
+                    preset,
+                    snap.config.launch_mode,
+                );
+            }
+        }
+
+        resp.context_menu(|ui| {
+            if ui.button("Open in Tab (In-App)").clicked() {
+                if let Some(serial) = &ready_serial {
+                    self.launch_app(serial, &app.package, &app.label, preset, LaunchMode::Tabbed);
+                }
+                ui.close();
+            }
+            if ui.button("Open in Standalone Window").clicked() {
+                if let Some(serial) = &ready_serial {
+                    self.launch_app(
+                        serial,
+                        &app.package,
+                        &app.label,
+                        preset,
+                        LaunchMode::Standalone,
+                    );
+                }
+                ui.close();
+            }
+            let pin_text = if is_pinned {
+                "Unpin from Desktop"
+            } else {
+                "Pin to Desktop"
+            };
+            if ui.button(pin_text).clicked() {
+                let mut cfg = snap.config.clone();
+                if is_pinned {
+                    cfg.pinned_packages.remove(&app.package);
+                } else {
+                    cfg.pinned_packages.insert(app.package.clone());
+                }
+                self.save_config(cfg);
+                ui.close();
+            }
+            if ui.button("Open on Phone Screen").clicked() {
+                if let Some(serial) = &ready_serial {
+                    self.backend.send(WorkerCommand::LaunchOnPhone {
+                        serial: serial.clone(),
+                        package: app.package.clone(),
+                    });
+                }
+                ui.close();
+            }
+            if ui.button("Force Stop App").clicked() {
+                if let Some(serial) = &ready_serial {
+                    self.backend.send(WorkerCommand::ForceStopApp {
+                        serial: serial.clone(),
+                        package: app.package.clone(),
+                    });
+                }
+                ui.close();
+            }
+        });
+    }
+
+    fn draw_app_icon(
+        &self,
+        ui: &mut egui::Ui,
+        package: &str,
+        label: &str,
+        size: f32,
+        radius: u8,
+    ) {
+        draw_app_icon_map(&self.icon_textures, ui, package, label, size, radius);
+    }
+
+    fn render_recents_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        work_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let w = (work_rect.width() * 0.88).clamp(620.0, 1080.0);
+        let h = (work_rect.height() * 0.82).clamp(380.0, 560.0);
+        let pos = Pos2::new(
+            work_rect.center().x - w * 0.5,
+            work_rect.center().y - h * 0.5,
+        );
+
+        let total_open = snap.embedded_tabs.len() + snap.windows.len();
+        let backend = self.backend.clone();
+        let icon_textures = &self.icon_textures;
+        let tab_textures = &self.tab_textures;
+        let mut focus_tab: Option<u64> = None;
+        let mut close_overlay = false;
+        let mut open_drawer = false;
+
+        show_glass_area(
+            ctx,
+            "dex_recents_overlay",
+            egui::Order::Foreground,
+            Rect::from_min_size(pos, Vec2::new(w, h)),
+            24,
+            20.0,
+            pal,
+            |ui| {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!("Recent Apps ({total_open})"))
+                                .size(19.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                    },
+                    |ui| {
+                        if ui.button("×").on_hover_text("Close (Esc)").clicked() {
+                            close_overlay = true;
+                        }
+                        if total_open > 0
+                            && ui
+                                .add(segment_pill("Clear All", false, pal))
+                                .on_hover_text("Close all open apps")
+                                .clicked()
+                        {
+                            for tab in &snap.embedded_tabs {
+                                backend.send(WorkerCommand::CloseEmbeddedTab(tab.id));
+                            }
+                            if !snap.windows.is_empty() {
+                                backend.send(WorkerCommand::StopAllWindows);
+                            }
+                            close_overlay = true;
+                        }
+                    },
+                );
+
+                ui.add_space(16.0);
+
+                if total_open == 0 {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(90.0);
+                        ui.label(
+                            RichText::new("No Recent Apps Open")
+                                .size(17.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Open Android apps from the App Drawer and they will appear here with live previews.",
+                            )
+                            .size(12.5)
+                            .color(pal.muted),
+                        );
+                        ui.add_space(16.0);
+                        if ui
+                            .add(header_action_pill("Open App Drawer", true, pal))
+                            .clicked()
+                        {
+                            open_drawer = true;
+                        }
+                    });
+                    return;
+                }
+
+                // Horizontal scrollable Android-style live preview cards
+                let card_w = 250.0;
+                let card_h = (h - 110.0).clamp(260.0, 410.0);
+                egui::ScrollArea::horizontal()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
+
+                            // 1. Embedded In-App live preview cards
+                            for tab in &snap.embedded_tabs {
+                                let pkg = tab.package.as_deref().unwrap_or("desktop");
+                                let is_cur = self.active_tab_id == Some(tab.id);
+                                let stroke = if is_cur {
+                                    Stroke::new(2.0, pal.accent)
+                                } else {
+                                    pal.glass_stroke
+                                };
+                                Frame::new()
+                                    .fill(pal.glass_card)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(18))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 20.0);
+                                        ui.set_height(card_h - 20.0);
+
+                                        // Card header: real app logo + title + Close ×
+                                        ui.horizontal(|ui| {
+                                            draw_app_icon_map(
+                                                icon_textures,
+                                                ui,
+                                                pkg,
+                                                &tab.title,
+                                                24.0,
+                                                6,
+                                            );
+                                            ui.label(
+                                                RichText::new(truncate_str(&tab.title, 18))
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(pal.text),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("×")
+                                                        .on_hover_text("Close app")
+                                                        .clicked()
+                                                    {
+                                                        backend.send(
+                                                            WorkerCommand::CloseEmbeddedTab(tab.id),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(8.0);
+
+                                        // Live video thumbnail preview (click to focus!)
+                                        let preview_h = (card_h - 72.0).max(160.0);
+                                        let (prect, presp) = ui.allocate_exact_size(
+                                            Vec2::new(card_w - 24.0, preview_h),
+                                            Sense::click(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            prect,
+                                            CornerRadius::same(12),
+                                            Color32::from_rgb(12, 16, 26),
+                                        );
+                                        if let Some((_, tex)) = tab_textures.get(&tab.id) {
+                                            let sz = tex.size_vec2();
+                                            let aspect = sz.x / sz.y.max(1.0);
+                                            let mut dw = prect.width();
+                                            let mut dh = dw / aspect;
+                                            if dh > prect.height() {
+                                                dh = prect.height();
+                                                dw = dh * aspect;
+                                            }
+                                            let fit = Rect::from_center_size(
+                                                prect.center(),
+                                                Vec2::new(dw, dh),
+                                            );
+                                            ui.painter().image(
+                                                tex.id(),
+                                                fit,
+                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            ui.painter().text(
+                                                prect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "Loading preview...",
+                                                egui::FontId::proportional(12.0),
+                                                pal.muted,
+                                            );
+                                        }
+                                        if presp.clicked() {
+                                            focus_tab = Some(tab.id);
+                                        }
+                                    });
+                            }
+
+                            // 2. Standalone OS Window cards
+                            for win in &snap.windows {
+                                let short = win.title.trim_start_matches("Android Desk · ");
+                                let pkg = match &win.mode {
+                                    WindowMode::AppWindow { package, .. } => package.as_str(),
+                                    _ => "desktop",
+                                };
+                                Frame::new()
+                                    .fill(pal.glass_card)
+                                    .stroke(pal.glass_stroke)
+                                    .corner_radius(CornerRadius::same(18))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 20.0);
+                                        ui.set_height(card_h - 20.0);
+
+                                        ui.horizontal(|ui| {
+                                            draw_app_icon_map(
+                                                icon_textures,
+                                                ui,
+                                                pkg,
+                                                short,
+                                                24.0,
+                                                6,
+                                            );
+                                            ui.label(
+                                                RichText::new(truncate_str(short, 18))
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(pal.text),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("×")
+                                                        .on_hover_text("Close window")
+                                                        .clicked()
+                                                    {
+                                                        backend
+                                                            .send(WorkerCommand::StopWindow(win.id));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(40.0);
+                                        ui.vertical_centered(|ui| {
+                                            draw_app_icon_map(
+                                                icon_textures,
+                                                ui,
+                                                pkg,
+                                                short,
+                                                64.0,
+                                                16,
+                                            );
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                RichText::new("Standalone Window")
+                                                    .size(12.5)
+                                                    .color(pal.ok),
+                                            );
+                                            ui.label(
+                                                RichText::new(win.mode.detail())
+                                                    .size(11.0)
+                                                    .color(pal.muted),
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                    });
+            },
+        );
+
+        if let Some(id) = focus_tab {
+            self.active_tab_id = Some(id);
+            self.overlay = DexOverlay::None;
+        } else if open_drawer {
+            self.overlay = DexOverlay::AppDrawer;
+        } else if close_overlay {
+            self.overlay = DexOverlay::None;
+        }
+    }
+
+    fn render_phone_flyout(
+        &mut self,
+        ctx: &egui::Context,
+        work_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let w = 410.0_f32.min(work_rect.width() - 24.0);
+        let h = (work_rect.height() - 16.0).clamp(380.0, 560.0);
+        let pos = Pos2::new(work_rect.right() - w - 16.0, work_rect.bottom() - h - 10.0);
+        let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+        let mut jump_to_sms: Option<String> = None;
+
+        show_glass_area(
+            ctx,
+            "dex_phone_flyout",
+            egui::Order::Foreground,
+            Rect::from_min_size(pos, Vec2::new(w, h)),
+            22,
+            16.0,
+            pal,
+            |ui| {
+                let backend = self.backend.clone();
+                let mut close = false;
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            RichText::new("Phone & Calls")
+                                .size(16.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                    },
+                    |ui| {
+                        if ui.small_button("×").clicked() {
+                            close = true;
+                        }
+                        if let Some(d) = ready_dev {
+                            if ui.small_button("Refresh").clicked() {
+                                backend.send(WorkerCommand::RefreshPhoneData(d.serial.clone()));
+                            }
+                        }
+                    },
+                );
+                if close {
+                    self.overlay = DexOverlay::None;
+                }
+                ui.add_space(8.0);
+
+                // Live Call Answer / End Call bar
+                ui.add_enabled_ui(ready_dev.is_some(), |ui| {
+                    ui.horizontal(|ui| {
+                        let ans = egui::Button::new(
+                            RichText::new("Answer Call").size(12.0).color(Color32::WHITE),
+                        )
+                        .min_size(Vec2::new(112.0, 30.0))
+                        .corner_radius(CornerRadius::same(12))
+                        .fill(pal.ok);
+                        if ui.add(ans).clicked() {
+                            if let Some(d) = ready_dev {
+                                backend.send(WorkerCommand::SendKey {
+                                    serial: d.serial.clone(),
+                                    action: DeviceKeyAction::CallAnswer,
+                                });
+                            }
+                        }
+                        let end = egui::Button::new(
+                            RichText::new("End Call").size(12.0).color(Color32::WHITE),
+                        )
+                        .min_size(Vec2::new(96.0, 30.0))
+                        .corner_radius(CornerRadius::same(12))
+                        .fill(pal.err);
+                        if ui.add(end).clicked() {
+                            if let Some(d) = ready_dev {
+                                backend.send(WorkerCommand::SendKey {
+                                    serial: d.serial.clone(),
+                                    action: DeviceKeyAction::CallEnd,
+                                });
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // Sub-tabs: Recents | Contacts | Keypad
+                ui.horizontal(|ui| {
+                    for (st, lbl) in [
+                        (PhoneSubTab::Recents, "Recents"),
+                        (PhoneSubTab::Contacts, "Contacts"),
+                        (PhoneSubTab::Keypad, "Keypad"),
+                    ] {
+                        if ui
+                            .add(segment_pill(lbl, self.phone_subtab == st, pal))
+                            .clicked()
+                        {
+                            self.phone_subtab = st;
+                        }
+                    }
+                    if snap.phone_data_loading {
+                        ui.spinner();
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                match self.phone_subtab {
+                    PhoneSubTab::Recents => {
+                        if snap.call_log.is_empty() {
+                            ui.label(
+                                RichText::new("No recent calls loaded. Click Refresh.")
+                                    .color(pal.muted),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                for entry in &snap.call_log {
+                                    Frame::new()
+                                        .fill(pal.glass_card)
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    let title = if entry.name.is_empty() {
+                                                        entry.number.as_str()
+                                                    } else {
+                                                        entry.name.as_str()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(truncate_str(title, 22))
+                                                            .strong()
+                                                            .color(pal.text),
+                                                    );
+                                                    let type_col = match entry.call_type {
+                                                        3 => pal.err,
+                                                        1 => pal.ok,
+                                                        _ => pal.muted,
+                                                    };
+                                                    let dur = if entry.duration_secs > 0 {
+                                                        format!(
+                                                            " · {}m {}s",
+                                                            entry.duration_secs / 60,
+                                                            entry.duration_secs % 60
+                                                        )
+                                                    } else {
+                                                        String::new()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · {}{}",
+                                                            entry.type_label(),
+                                                            entry.number,
+                                                            dur
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(type_col),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui.small_button("SMS").clicked() {
+                                                            jump_to_sms = Some(entry.number.clone());
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                ready_dev.is_some(),
+                                                                egui::Button::new(
+                                                                    RichText::new("Call")
+                                                                        .size(11.5)
+                                                                        .color(Color32::WHITE),
+                                                                )
+                                                                .fill(pal.ok)
+                                                                .corner_radius(CornerRadius::same(8)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            if let Some(d) = ready_dev {
+                                                                backend.send(
+                                                                    WorkerCommand::PlaceCall {
+                                                                        serial: d.serial.clone(),
+                                                                        number: entry.number.clone(),
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            });
+                        }
+                    }
+                    PhoneSubTab::Contacts => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.contact_search)
+                                .desired_width(w - 40.0)
+                                .hint_text("Search contacts or numbers..."),
+                        );
+                        ui.add_space(8.0);
+                        let q = self.contact_search.trim().to_lowercase();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let mut shown = 0usize;
+                            for c in &snap.contacts {
+                                if !q.is_empty()
+                                    && !c.name.to_lowercase().contains(&q)
+                                    && !c.number.to_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                shown += 1;
+                                if shown > 80 {
+                                    break;
+                                }
+                                Frame::new()
+                                    .fill(pal.glass_card)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(truncate_str(&c.name, 22))
+                                                        .strong()
+                                                        .color(pal.text),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&c.number)
+                                                        .size(11.0)
+                                                        .color(pal.muted),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("SMS").clicked() {
+                                                        jump_to_sms = Some(c.number.clone());
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            ready_dev.is_some(),
+                                                            egui::Button::new(
+                                                                RichText::new("Call")
+                                                                    .size(11.5)
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .fill(pal.ok)
+                                                            .corner_radius(CornerRadius::same(8)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if let Some(d) = ready_dev {
+                                                            backend.send(
+                                                                WorkerCommand::PlaceCall {
+                                                                    serial: d.serial.clone(),
+                                                                    number: c.number.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(5.0);
+                            }
+                            if shown == 0 {
+                                ui.label(RichText::new("No matching contacts.").color(pal.muted));
+                            }
+                        });
+                    }
+                    PhoneSubTab::Keypad => {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.dial_number)
+                                    .desired_width(w - 110.0)
+                                    .hint_text("Enter phone number..."),
+                            );
+                            if ui.button("⌫").clicked() {
+                                self.dial_number.pop();
+                            }
+                        });
+                        ui.add_space(10.0);
+                        let keys = [
+                            ["1", "2", "3"],
+                            ["4", "5", "6"],
+                            ["7", "8", "9"],
+                            ["*", "0", "#"],
+                        ];
+                        let key_w = ((w - 60.0) / 3.0).max(70.0);
+                        for row in keys {
+                            ui.horizontal(|ui| {
+                                for k in row {
+                                    let btn = egui::Button::new(
+                                        RichText::new(k).size(18.0).strong().color(pal.text),
+                                    )
+                                    .min_size(Vec2::new(key_w, 46.0))
+                                    .corner_radius(CornerRadius::same(14))
+                                    .fill(pal.glass_card);
+                                    if ui.add(btn).clicked() {
+                                        self.dial_number.push_str(k);
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let call_btn = egui::Button::new(
+                                RichText::new("Call Now")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .min_size(Vec2::new((w - 50.0) * 0.6, 40.0))
+                            .corner_radius(CornerRadius::same(16))
+                            .fill(pal.ok);
+                            if ui
+                                .add_enabled(
+                                    ready_dev.is_some() && !self.dial_number.trim().is_empty(),
+                                    call_btn,
+                                )
+                                .clicked()
+                            {
+                                if let Some(d) = ready_dev {
+                                    backend.send(WorkerCommand::PlaceCall {
+                                        serial: d.serial.clone(),
+                                        number: self.dial_number.clone(),
+                                    });
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.dial_number.trim().is_empty(),
+                                    egui::Button::new(
+                                        RichText::new("Message")
+                                            .size(13.0)
+                                            .color(pal.text),
+                                    )
+                                    .min_size(Vec2::new((w - 50.0) * 0.36, 40.0))
+                                    .corner_radius(CornerRadius::same(16))
+                                    .fill(pal.glass_card),
+                                )
+                                .clicked()
+                            {
+                                jump_to_sms = Some(self.dial_number.clone());
+                            }
+                        });
+                    }
+                }
+            },
+        );
+
+        if let Some(num) = jump_to_sms {
+            self.sms_to = num;
+            self.overlay = DexOverlay::Messages;
+            if let Some(d) = ready_dev {
+                self.backend.send(WorkerCommand::RefreshSms(d.serial.clone()));
+            }
+        }
+    }
+
+    fn render_messages_flyout(
+        &mut self,
+        ctx: &egui::Context,
+        work_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let w = 420.0_f32.min(work_rect.width() - 24.0);
+        let h = (work_rect.height() - 16.0).clamp(380.0, 560.0);
+        let pos = Pos2::new(work_rect.right() - w - 16.0, work_rect.bottom() - h - 10.0);
+        let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+
+        show_glass_area(
+            ctx,
+            "dex_messages_flyout",
+            egui::Order::Foreground,
+            Rect::from_min_size(pos, Vec2::new(w, h)),
+            22,
+            16.0,
+            pal,
+            |ui| {
+                let backend = self.backend.clone();
+                let mut close = false;
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!("Messages ({})", snap.sms_messages.len()))
+                                .size(16.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                    },
+                    |ui| {
+                        if ui.small_button("×").clicked() {
+                            close = true;
+                        }
+                        if let Some(d) = ready_dev {
+                            if ui.small_button("Refresh").clicked() {
+                                backend.send(WorkerCommand::RefreshSms(d.serial.clone()));
+                            }
+                        }
+                    },
+                );
+                if close {
+                    self.overlay = DexOverlay::None;
+                }
+                ui.add_space(8.0);
+
+                // Quick SMS Compose / Reply card
+                Frame::new()
+                    .fill(pal.glass_card)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("To:").size(12.0).color(pal.muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sms_to)
+                                    .desired_width(w - 92.0)
+                                    .hint_text("Phone number"),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sms_body)
+                                    .desired_width(w - 120.0)
+                                    .hint_text("Type SMS message..."),
+                            );
+                            let send_btn = egui::Button::new(
+                                RichText::new("Send").size(12.0).color(Color32::WHITE),
+                            )
+                            .corner_radius(CornerRadius::same(10))
+                            .fill(pal.accent);
+                            if ui
+                                .add_enabled(
+                                    ready_dev.is_some() && !self.sms_to.trim().is_empty(),
+                                    send_btn,
+                                )
+                                .clicked()
+                            {
+                                if let Some(d) = ready_dev {
+                                    backend.send(WorkerCommand::ComposeSms {
+                                        serial: d.serial.clone(),
+                                        number: self.sms_to.clone(),
+                                        body: self.sms_body.clone(),
+                                    });
+                                    self.sms_body.clear();
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sms_search)
+                            .desired_width(w - 58.0)
+                            .hint_text("Search SMS or OTP codes..."),
+                    );
+                    if snap.sms_loading {
+                        ui.spinner();
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                let q = self.sms_search.trim().to_lowercase();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut count = 0usize;
+                    for msg in &snap.sms_messages {
+                        if !q.is_empty()
+                            && !msg.address.to_lowercase().contains(&q)
+                            && !msg.body.to_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        count += 1;
+                        Frame::new()
+                            .fill(pal.glass_card)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&msg.address)
+                                            .strong()
+                                            .color(if msg.incoming { pal.accent } else { pal.ok }),
+                                    );
+                                    ui.label(
+                                        RichText::new(if msg.incoming { "In" } else { "Sent" })
+                                            .size(10.5)
+                                            .color(pal.muted),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Reply").clicked() {
+                                                self.sms_to = msg.address.clone();
+                                            }
+                                            if ui.small_button("Copy").clicked() {
+                                                ctx.copy_text(msg.body.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.label(RichText::new(&msg.body).size(12.0).color(pal.text));
+                            });
+                        ui.add_space(6.0);
+                    }
+                    if count == 0 {
+                        ui.label(
+                            RichText::new("No SMS messages loaded. Click Refresh.")
+                                .color(pal.muted),
+                        );
+                    }
+                });
+            },
+        );
+    }
+
+    fn render_quick_panel_flyout(
+        &mut self,
+        ctx: &egui::Context,
+        work_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let w = 368.0;
+        let h = 472.0_f32.min(work_rect.height() - 16.0);
+        let pos = Pos2::new(work_rect.right() - w - 18.0, work_rect.bottom() - h - 10.0);
+        let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+
+        show_glass_area(
+            ctx,
+            "dex_quick_panel",
+            egui::Order::Foreground,
+            Rect::from_min_size(pos, Vec2::new(w, h)),
+            24,
+            16.0,
+            pal,
+            |ui| {
+                let mut close = false;
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            RichText::new("Quick Settings")
+                                .size(15.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                    },
+                    |ui| {
+                        if ui.small_button("×").clicked() {
+                            close = true;
+                        }
+                    },
+                );
+                if close {
+                    self.overlay = DexOverlay::None;
+                }
+                ui.add_space(10.0);
+
+                ui.add_enabled_ui(ready_dev.is_some(), |ui| {
+                    // Row 1: Two wide One UI pill toggles (Wi-Fi & Bluetooth)
+                    let half_w = ((w - 42.0) * 0.5).max(140.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let wifi_on = snap.telemetry.wifi_on.unwrap_or(true);
+                        let wifi_sub = if wifi_on { "On" } else { "Off" };
+                        if oneui_wide_pill(ui, half_w, "Wi-Fi", wifi_sub, wifi_on, QsGlyph::Wifi, pal)
+                            .clicked()
+                        {
+                            if let Some(d) = ready_dev {
+                                self.backend.send(WorkerCommand::ToggleQuickSetting {
+                                    serial: d.serial.clone(),
+                                    toggle: QuickToggle::Wifi,
+                                });
+                            }
+                        }
+
+                        let bt_on = snap.telemetry.bluetooth_on.unwrap_or(false);
+                        let bt_sub = if bt_on { "On" } else { "Off" };
+                        if oneui_wide_pill(
+                            ui,
+                            half_w,
+                            "Bluetooth",
+                            bt_sub,
+                            bt_on,
+                            QsGlyph::Bluetooth,
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            if let Some(d) = ready_dev {
+                                self.backend.send(WorkerCommand::ToggleQuickSetting {
+                                    serial: d.serial.clone(),
+                                    toggle: QuickToggle::Bluetooth,
+                                });
+                            }
+                        }
+                    });
+
+                    ui.add_space(14.0);
+
+                    // Row 2–4: Circular One UI Quick Toggles Grid (3 columns)
+                    let tiles: [(QuickToggle, &str, bool, QsGlyph); 7] = [
+                        (QuickToggle::Mute, "Mute", snap.telemetry.muted, QsGlyph::Mute),
+                        (
+                            QuickToggle::MobileData,
+                            "Mobile Data",
+                            snap.telemetry.mobile_data_on.unwrap_or(false),
+                            QsGlyph::Signal,
+                        ),
+                        (
+                            QuickToggle::Airplane,
+                            "Airplane",
+                            snap.telemetry.airplane_on.unwrap_or(false),
+                            QsGlyph::Airplane,
+                        ),
+                        (
+                            QuickToggle::AutoRotate,
+                            "Auto Rotate",
+                            snap.telemetry.auto_rotate_on.unwrap_or(false),
+                            QsGlyph::Rotate,
+                        ),
+                        (
+                            QuickToggle::Location,
+                            "Location",
+                            snap.telemetry.location_on.unwrap_or(false),
+                            QsGlyph::Pin,
+                        ),
+                        (
+                            QuickToggle::Screen,
+                            "Screen",
+                            snap.telemetry.screen_awake.unwrap_or(true),
+                            QsGlyph::Screen,
+                        ),
+                        (
+                            QuickToggle::Record,
+                            if snap.recording { "Stop Rec" } else { "Record" },
+                            snap.recording,
+                            QsGlyph::Record,
+                        ),
+                    ];
+
+                    let cell_w = (w - 36.0) / 3.0;
+                    for row in tiles.chunks(3) {
+                        ui.horizontal(|ui| {
+                            for (toggle, label, active, glyph) in row {
+                                if oneui_circle_tile(ui, cell_w, label, *active, *glyph, pal)
+                                    .clicked()
+                                {
+                                    if let Some(d) = ready_dev {
+                                        self.backend.send(WorkerCommand::ToggleQuickSetting {
+                                            serial: d.serial.clone(),
+                                            toggle: *toggle,
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
+
+                    ui.add_space(4.0);
+
+                    // Thick One UI Media Volume Pill Bar
+                    if let Some((cur, max)) = snap.telemetry.volume_media {
+                        let mut level = cur;
+                        Frame::new()
+                            .fill(pal.glass_card)
+                            .corner_radius(CornerRadius::same(18))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("♪").size(15.0).color(pal.accent));
+                                    let resp = ui.add(
+                                        egui::Slider::new(&mut level, 0..=max)
+                                            .show_value(true),
+                                    );
+                                    if resp.drag_stopped()
+                                        || (resp.changed() && !resp.dragged())
+                                    {
+                                        if let Some(d) = ready_dev {
+                                            self.backend.send(WorkerCommand::SetVolume {
+                                                serial: d.serial.clone(),
+                                                stream: AudioStream::Media,
+                                                level,
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                    }
+
+                    ui.add_space(8.0);
+
+                    // Media Output Pill Row (toggles PC audio forwarding)
+                    let audio_on = snap.config.stream.audio;
+                    let out_lbl = if audio_on {
+                        "Media Output · PC Speakers"
+                    } else {
+                        "Media Output · Phone Only"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(out_lbl).size(12.5).color(pal.text))
+                                .min_size(Vec2::new(w - 36.0, 34.0))
+                                .corner_radius(CornerRadius::same(17))
+                                .fill(pal.glass_card),
+                        )
+                        .clicked()
+                    {
+                        let mut cfg = snap.config.clone();
+                        cfg.stream.audio = !cfg.stream.audio;
+                        self.save_config(cfg);
+                    }
+                });
+            },
+        );
+    }
+
+    fn render_notifications_flyout(
+        &mut self,
+        ctx: &egui::Context,
+        work_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let w = 385.0;
+        let h = (work_rect.height() * 0.78).clamp(280.0, 500.0);
+        let pos = Pos2::new(work_rect.right() - w - 18.0, work_rect.bottom() - h - 10.0);
+        let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
+        let preset = active_preset(&snap.config);
+
+        show_glass_area(
+            ctx,
+            "dex_notifications",
+            egui::Order::Foreground,
+            Rect::from_min_size(pos, Vec2::new(w, h)),
+            22,
+            16.0,
+            pal,
+            |ui| {
+                        let backend = self.backend.clone();
+                        let mut close = false;
+                        egui::Sides::new().show(
+                            ui,
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Notifications ({})",
+                                        snap.notifications.len()
+                                    ))
+                                    .size(15.5)
+                                    .strong()
+                                    .color(pal.text),
+                                );
+                            },
+                            |ui| {
+                                if ui.small_button("×").clicked() {
+                                    close = true;
+                                }
+                                if let Some(d) = ready_dev {
+                                    if ui.small_button("Refresh").clicked() {
+                                        backend.send(WorkerCommand::RefreshDeviceData(
+                                            d.serial.clone(),
+                                        ));
+                                    }
+                                }
+                            },
+                        );
+                        if close {
+                            self.overlay = DexOverlay::None;
+                        }
+                        ui.add_space(10.0);
+
+                        if snap.notifications.is_empty() {
+                            ui.label(RichText::new("No active notifications.").color(pal.muted));
+                            return;
+                        }
+
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for item in &snap.notifications {
+                                Frame::new()
+                                    .fill(pal.glass_card)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        let backend = self.backend.clone();
+                                        let icons = &self.icon_textures;
+                                        egui::Sides::new().show(
+                                            ui,
+                                            |ui| {
+                                                draw_app_icon_map(
+                                                    icons,
+                                                    ui,
+                                                    &item.package,
+                                                    &item.app_name,
+                                                    28.0,
+                                                    8,
+                                                );
+                                                ui.label(
+                                                    RichText::new(&item.app_name)
+                                                        .strong()
+                                                        .color(pal.accent),
+                                                );
+                                            },
+                                            |ui| {
+                                                if let Some(d) = ready_dev {
+                                                    if snap.tools.scrcpy_supports_vd
+                                                        && ui.small_button("Open").clicked()
+                                                    {
+                                                        match snap.config.launch_mode {
+                                                            LaunchMode::Standalone => {
+                                                                backend.send(
+                                                                    WorkerCommand::LaunchAppWindow {
+                                                                        serial: d.serial.clone(),
+                                                                        package: item.package.clone(),
+                                                                        app_label: item.app_name.clone(),
+                                                                        preset: preset.clone(),
+                                                                    },
+                                                                );
+                                                            }
+                                                            LaunchMode::Tabbed => {
+                                                                backend.send(
+                                                                    WorkerCommand::LaunchEmbeddedTab {
+                                                                        serial: d.serial.clone(),
+                                                                        package: Some(
+                                                                            item.package.clone(),
+                                                                        ),
+                                                                        title: item.app_name.clone(),
+                                                                        preset: preset.clone(),
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        if !item.title.is_empty() {
+                                            ui.label(
+                                                RichText::new(&item.title).strong().color(pal.text),
+                                            );
+                                        }
+                                        if !item.text.is_empty() {
+                                            ui.label(
+                                                RichText::new(&item.text)
+                                                    .size(12.0)
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        });
+            },
+        );
+    }
+
+    fn render_wifi_flyout(
+        &mut self,
+        ctx: &egui::Context,
+        work_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        // Multi-Device Manager Side Drawer (Screenshot 3 style)
+        let w = 430.0_f32.min(work_rect.width() - 24.0);
+        let h = (work_rect.height() - 16.0).max(360.0);
+        let pos = Pos2::new(work_rect.right() - w - 14.0, work_rect.top() + 8.0);
+
+        show_glass_area(
+            ctx,
+            "dex_wifi_flyout",
+            egui::Order::Foreground,
+            Rect::from_min_size(pos, Vec2::new(w, h)),
+            22,
+            18.0,
+            pal,
+            |ui| {
+                let backend = self.backend.clone();
+                let mut close = false;
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Multi-Device Manager")
+                                    .size(16.5)
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                            ui.label(
+                                RichText::new("Manage connected & saved Android devices")
+                                    .size(11.5)
+                                    .color(pal.muted),
+                            );
+                        });
+                    },
+                    |ui| {
+                        if ui.small_button("×").clicked() {
+                            close = true;
+                        }
+                        if ui.small_button("Refresh").clicked() {
+                            backend.send(WorkerCommand::RefreshDevices);
+                        }
+                    },
+                );
+                if close {
+                    self.overlay = DexOverlay::None;
+                }
+                ui.add_space(12.0);
+
+                // Section header + amber "+ Add New Device" button
+                let mut toggle_add = false;
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            RichText::new("CONFIGURED DEVICES")
+                                .size(11.0)
+                                .strong()
+                                .color(pal.muted),
+                        );
+                    },
+                    |ui| {
+                        let add_btn = egui::Button::new(
+                            RichText::new(if self.add_device_expanded {
+                                "Hide Setup"
+                            } else {
+                                "+ Add New Device"
+                            })
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::from_rgb(17, 24, 39)),
+                        )
+                        .min_size(Vec2::new(0.0, 28.0))
+                        .corner_radius(CornerRadius::same(10))
+                        .fill(Color32::from_rgb(245, 179, 1));
+                        if ui.add(add_btn).clicked() {
+                            toggle_add = true;
+                        }
+                    },
+                );
+                if toggle_add {
+                    self.add_device_expanded = !self.add_device_expanded;
+                }
+                ui.add_space(10.0);
+
+                let list_h = (h - 148.0).max(160.0);
+                let mut cfg_update: Option<PersistedConfig> = None;
+
+                egui::ScrollArea::vertical()
+                    .max_height(list_h)
+                    .show(ui, |ui| {
+                        // Configured & live devices cards
+                        if snap.config.saved_devices.is_empty() && snap.devices.is_empty() {
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("No Android devices configured yet.")
+                                            .color(pal.muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Plug in a phone via USB or click + Add New Device for Wireless ADB.",
+                                        )
+                                        .size(11.5)
+                                        .color(pal.muted),
+                                    );
+                                });
+                        } else {
+                            for (idx, saved) in snap.config.saved_devices.iter().enumerate() {
+                                let live = snap.devices.iter().find(|d| d.serial == saved.serial);
+                                let is_active = snap.selected_serial.as_deref()
+                                    == Some(saved.serial.as_str())
+                                    && live.is_some_and(|d| d.state.is_ready());
+                                let stroke = if is_active {
+                                    Stroke::new(1.4, Color32::from_rgb(245, 179, 1))
+                                } else {
+                                    pal.glass_stroke
+                                };
+                                Frame::new()
+                                    .fill(pal.glass_card)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            // Green Android badge
+                                            let (ar, _) = ui.allocate_exact_size(
+                                                Vec2::splat(30.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                ar,
+                                                CornerRadius::same(8),
+                                                Color32::from_rgba_unmultiplied(132, 204, 22, 34),
+                                            );
+                                            ui.painter().text(
+                                                ar.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "A",
+                                                egui::FontId::proportional(15.0),
+                                                Color32::from_rgb(163, 230, 53),
+                                            );
+                                            ui.add_space(6.0);
+
+                                            ui.vertical(|ui| {
+                                                if self.renaming_serial.as_deref()
+                                                    == Some(saved.serial.as_str())
+                                                {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.rename_buf,
+                                                            )
+                                                            .desired_width(140.0),
+                                                        );
+                                                        if ui.small_button("Save").clicked() {
+                                                            let new_name =
+                                                                self.rename_buf.trim().to_string();
+                                                            if !new_name.is_empty() {
+                                                                let mut cfg = snap.config.clone();
+                                                                if let Some(s) = cfg
+                                                                    .saved_devices
+                                                                    .iter_mut()
+                                                                    .find(|x| {
+                                                                        x.serial == saved.serial
+                                                                    })
+                                                                {
+                                                                    s.nickname = new_name;
+                                                                }
+                                                                cfg_update = Some(cfg);
+                                                            }
+                                                            self.renaming_serial = None;
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new(&saved.nickname)
+                                                            .size(13.5)
+                                                            .strong()
+                                                            .color(pal.text),
+                                                    );
+                                                }
+                                                let transport = live
+                                                    .map(|d| d.transport.label())
+                                                    .unwrap_or("Offline");
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Desktop {idx} · {} · {transport}",
+                                                        saved.serial
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(pal.muted),
+                                                );
+                                            });
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("×")
+                                                        .on_hover_text("Remove device")
+                                                        .clicked()
+                                                    {
+                                                        let mut cfg = snap.config.clone();
+                                                        cfg.saved_devices
+                                                            .retain(|x| x.serial != saved.serial);
+                                                        cfg_update = Some(cfg);
+                                                    }
+                                                    if is_active {
+                                                        Frame::new()
+                                                            .fill(Color32::from_rgba_unmultiplied(
+                                                                16, 185, 129, 44,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(6))
+                                                            .inner_margin(Margin::symmetric(7, 3))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new("ACTIVE")
+                                                                        .size(10.5)
+                                                                        .strong()
+                                                                        .color(pal.ok),
+                                                                );
+                                                            });
+                                                    } else if live.is_some() {
+                                                        if ui.small_button("Use").clicked() {
+                                                            backend.send(
+                                                                WorkerCommand::SelectDevice(Some(
+                                                                    saved.serial.clone(),
+                                                                )),
+                                                            );
+                                                        }
+                                                    } else if let Some(ep) = &saved.wifi_endpoint {
+                                                        if ui.small_button("Connect").clicked() {
+                                                            backend.send(
+                                                                WorkerCommand::ConnectWifi {
+                                                                    endpoint: ep.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                    if ui
+                                                        .small_button("Rename")
+                                                        .clicked()
+                                                    {
+                                                        self.renaming_serial =
+                                                            Some(saved.serial.clone());
+                                                        self.rename_buf = saved.nickname.clone();
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+
+                        // Expandable Add New Device / Wireless ADB setup
+                        if self.add_device_expanded || snap.devices.is_empty() {
+                            ui.add_space(6.0);
+                            let usb_dev = snap
+                                .devices
+                                .iter()
+                                .find(|d| d.transport == TransportKind::Usb && d.state.is_ready());
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Switch USB Phone to Wi-Fi")
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label("Port:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.tcpip_port_input)
+                                                .desired_width(60.0),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                usb_dev.is_some(),
+                                                header_action_pill("Enable Wi-Fi", true, pal),
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(d) = usb_dev {
+                                                let port = self
+                                                    .tcpip_port_input
+                                                    .trim()
+                                                    .parse::<u16>()
+                                                    .unwrap_or(5555);
+                                                backend.send(WorkerCommand::EnableTcpipAndConnect {
+                                                    serial: d.serial.clone(),
+                                                    port,
+                                                });
+                                            }
+                                        }
+                                    });
+                                });
+
+                            ui.add_space(8.0);
+
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Connect Wi-Fi Endpoint")
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.wifi_connect_input)
+                                                .desired_width(185.0)
+                                                .hint_text("192.168.1.100:5555"),
+                                        );
+                                        if ui.button("Connect").clicked() {
+                                            backend.send(WorkerCommand::ConnectWifi {
+                                                endpoint: self.wifi_connect_input.clone(),
+                                            });
+                                        }
+                                        if ui.button("Drop").clicked() {
+                                            backend.send(WorkerCommand::DisconnectWifi {
+                                                endpoint: self.wifi_connect_input.clone(),
+                                            });
+                                        }
+                                    });
+                                });
+
+                            ui.add_space(8.0);
+
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Android 11+ Wireless Pairing")
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.wifi_pair_endpoint)
+                                                .desired_width(160.0)
+                                                .hint_text("IP:pair_port"),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.wifi_pair_code)
+                                                .desired_width(84.0)
+                                                .hint_text("6-digit"),
+                                        );
+                                        if ui.button("Pair").clicked() {
+                                            backend.send(WorkerCommand::PairWifi {
+                                                endpoint: self.wifi_pair_endpoint.clone(),
+                                                code: self.wifi_pair_code.clone(),
+                                            });
+                                        }
+                                    });
+                                });
+                        }
+                    });
+
+                if let Some(cfg) = cfg_update {
+                    self.save_config(cfg);
+                }
+
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(pal.glass_card)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Shortcut: Ctrl + Alt + Left / Right to switch devices")
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                    });
+            },
+        );
+    }
+
+    fn render_settings_modal(
+        &mut self,
+        ctx: &egui::Context,
+        work_rect: Rect,
+        snap: &UiSnapshot,
+        pal: &DexPalette,
+    ) {
+        let w = 620.0_f32.min(work_rect.width() - 40.0);
+        let h = (work_rect.height() * 0.88).clamp(380.0, 580.0);
+        let pos = Pos2::new(
+            work_rect.center().x - w * 0.5,
+            work_rect.center().y - h * 0.5,
+        );
+
+        let mut cfg = snap.config.clone();
+        let mut dirty = false;
+
+        show_glass_area(
+            ctx,
+            "dex_settings_modal",
+            egui::Order::Foreground,
+            Rect::from_min_size(pos, Vec2::new(w, h)),
+            22,
+            18.0,
+            pal,
+            |ui| {
+
+                        let mut close = false;
+                        egui::Sides::new().show(
+                            ui,
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Android Desk Settings")
+                                        .size(17.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                            },
+                            |ui| {
+                                if ui.button("×").clicked() {
+                                    close = true;
+                                }
+                            },
+                        );
+                        if close {
+                            self.overlay = DexOverlay::None;
+                        }
+                        ui.add_space(10.0);
+
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            // App Launch Mode Setting (Standalone Windows vs Tabbed In-App)
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("App Launch Mode").strong().color(pal.text),
+                                    );
+                                    ui.label(
+                                        RichText::new("Choose whether Android apps open as independent OS windows or embedded tabs inside Android Desk.")
+                                            .size(11.5)
+                                            .color(pal.muted),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        for mode in [LaunchMode::Standalone, LaunchMode::Tabbed] {
+                                            if ui
+                                                .add(segment_pill(
+                                                    mode.label(),
+                                                    cfg.launch_mode == mode,
+                                                    pal,
+                                                ))
+                                                .clicked()
+                                            {
+                                                cfg.launch_mode = mode;
+                                                dirty = true;
+                                            }
+                                        }
+                                    });
+                                });
+
+                            ui.add_space(8.0);
+
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Display & Stream").strong().color(pal.text),
+                                    );
+                                    dirty |= ui
+                                        .add(
+                                            egui::Slider::new(&mut cfg.stream.bitrate_mbps, 2..=40)
+                                                .text("Bitrate (Mbps)"),
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .add(
+                                            egui::Slider::new(&mut cfg.stream.max_fps, 15..=120)
+                                                .text("Max FPS"),
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .checkbox(&mut cfg.stream.audio, "Forward Android audio")
+                                        .changed();
+                                    dirty |= ui
+                                        .checkbox(
+                                            &mut cfg.stream.uhid_keyboard,
+                                            "UHID physical keyboard input",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .checkbox(
+                                            &mut cfg.stream.stay_awake,
+                                            "Keep phone awake while connected",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .checkbox(
+                                            &mut cfg.stream.turn_screen_off_on_mirror,
+                                            "Turn phone screen off in Full Mirror",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .checkbox(
+                                            &mut cfg.stream.keep_vd_content_on_close,
+                                            "Keep app alive on phone after closing window",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .checkbox(
+                                            &mut cfg.stream.always_on_top,
+                                            "Always-on-top app windows",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .checkbox(
+                                            &mut cfg.auto_reconnect_wifi,
+                                            "Auto-reconnect last Wi-Fi device",
+                                        )
+                                        .changed();
+                                    dirty |= ui
+                                        .checkbox(
+                                            &mut cfg.show_desktop_widgets,
+                                            "Show desktop media player & Google search bar",
+                                        )
+                                        .changed();
+                                });
+
+                            ui.add_space(8.0);
+
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Custom Window Size Presets")
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.new_preset_name)
+                                                .desired_width(130.0)
+                                                .hint_text("Name"),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.new_preset_w)
+                                                .desired_width(54.0),
+                                        );
+                                        ui.label("×");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.new_preset_h)
+                                                .desired_width(54.0),
+                                        );
+                                        ui.label("DPI");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.new_preset_dpi)
+                                                .desired_width(48.0),
+                                        );
+                                        if ui.button("Add").clicked() {
+                                            if let (Ok(pw), Ok(ph), Ok(dpi)) = (
+                                                self.new_preset_w.trim().parse::<u32>(),
+                                                self.new_preset_h.trim().parse::<u32>(),
+                                                self.new_preset_dpi.trim().parse::<u32>(),
+                                            ) {
+                                                let name = self.new_preset_name.trim();
+                                                if !name.is_empty()
+                                                    && pw >= 320
+                                                    && ph >= 320
+                                                    && dpi >= 80
+                                                {
+                                                    let id = format!(
+                                                        "custom_{}",
+                                                        name.to_lowercase()
+                                                            .chars()
+                                                            .filter(|c| c.is_ascii_alphanumeric())
+                                                            .collect::<String>()
+                                                    );
+                                                    cfg.custom_presets.retain(|p| p.id != id);
+                                                    cfg.custom_presets.push(WindowPreset {
+                                                        id,
+                                                        name: name.to_string(),
+                                                        width: pw,
+                                                        height: ph,
+                                                        dpi,
+                                                        builtin: false,
+                                                    });
+                                                    self.new_preset_name.clear();
+                                                    dirty = true;
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let mut del_id: Option<String> = None;
+                                    for p in &cfg.custom_presets {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{} — {}", p.name, p.summary()));
+                                            if ui.small_button("Delete").clicked() {
+                                                del_id = Some(p.id.clone());
+                                            }
+                                        });
+                                    }
+                                    if let Some(id) = del_id {
+                                        cfg.custom_presets.retain(|p| p.id != id);
+                                        dirty = true;
+                                    }
+                                });
+
+                            ui.add_space(8.0);
+
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("ADB & scrcpy Engine")
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "ADB: {} | scrcpy: {}",
+                                            snap.tools
+                                                .adb_path
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| "missing".to_string()),
+                                            snap.tools
+                                                .scrcpy_version
+                                                .as_deref()
+                                                .unwrap_or("missing")
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.muted),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([88.0, 18.0], egui::Label::new("ADB path:"));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.adb_override_buf)
+                                                .desired_width(320.0)
+                                                .hint_text("Auto-detect"),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([88.0, 18.0], egui::Label::new("scrcpy path:"));
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.scrcpy_override_buf,
+                                            )
+                                            .desired_width(320.0)
+                                            .hint_text("Auto-detect"),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Apply Paths").clicked() {
+                                            cfg.adb_override =
+                                                if self.adb_override_buf.trim().is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(self.adb_override_buf.trim().to_string())
+                                                };
+                                            cfg.scrcpy_override =
+                                                if self.scrcpy_override_buf.trim().is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(self.scrcpy_override_buf.trim().to_string())
+                                                };
+                                            dirty = true;
+                                        }
+                                        if ui.button("Re-detect").clicked() {
+                                            self.backend.send(WorkerCommand::RedetectTools);
+                                        }
+                                        ui.checkbox(&mut self.show_logs, "Activity Log");
+                                    });
+                                    if self.show_logs {
+                                        ui.add_space(6.0);
+                                        for line in snap.activity_log.iter().rev().take(12) {
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+            },
+        );
+
+        if dirty {
+            self.save_config(cfg);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_glass_area(
+    ctx: &egui::Context,
+    id: &'static str,
+    order: egui::Order,
+    rect: Rect,
+    radius: u8,
+    pad: f32,
+    pal: &DexPalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Area::new(egui::Id::new(id))
+        .fixed_pos(rect.min)
+        .order(order)
+        .show(ctx, |ui| {
+            let (outer, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+            let cr = CornerRadius::same(radius);
+            ui.painter().add(pal.shadow.as_shape(outer, cr));
+            ui.painter().rect_filled(outer, cr, pal.glass_bg);
+            ui.painter()
+                .rect_stroke(outer, cr, pal.glass_stroke, egui::StrokeKind::Inside);
+            let inner = outer.shrink(pad);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.set_clip_rect(inner);
+                add_contents(ui);
+            });
+        });
+}
+
+#[derive(Clone, Copy)]
+enum WindowBtnKind {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Circular GNOME / Libadwaita style window buttons matching the user's reference mockup.
+fn circular_window_btn(
+    ui: &mut egui::Ui,
+    kind: WindowBtnKind,
+    pal: &DexPalette,
+    is_maximized: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let bg = if resp.hovered() {
+        match kind {
+            WindowBtnKind::Close => Color32::from_rgba_unmultiplied(239, 68, 68, 215),
+            _ => pal.win_btn_hover,
+        }
+    } else {
+        pal.win_btn_bg
+    };
+    let fg = if resp.hovered() && matches!(kind, WindowBtnKind::Close) {
+        Color32::WHITE
+    } else {
+        pal.win_btn_glyph
+    };
+
+    let p = ui.painter();
+    let c = rect.center();
+    p.circle_filled(c, 13.5, bg);
+    let st = Stroke::new(1.5, fg);
+
+    match kind {
+        WindowBtnKind::Minimize => {
+            p.line_segment([Pos2::new(c.x - 4.5, c.y + 2.5), Pos2::new(c.x + 4.5, c.y + 2.5)], st);
+        }
+        WindowBtnKind::Maximize => {
+            if is_maximized {
+                // Overlapping restore squares (❐)
+                let front = Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 2.5), Vec2::splat(6.5));
+                p.rect_stroke(front, CornerRadius::same(1), st, egui::StrokeKind::Middle);
+                let back_top = Pos2::new(c.x - 2.0, c.y - 4.5);
+                let back_tr = Pos2::new(c.x + 4.5, c.y - 4.5);
+                let back_br = Pos2::new(c.x + 4.5, c.y + 2.0);
+                p.line_segment([back_top, back_tr], st);
+                p.line_segment([back_tr, back_br], st);
+            } else {
+                let r = Rect::from_center_size(c, Vec2::splat(8.5));
+                p.rect_stroke(r, CornerRadius::same(1), st, egui::StrokeKind::Middle);
+            }
+        }
+        WindowBtnKind::Close => {
+            p.line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], st);
+            p.line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], st);
+        }
+    }
+    resp
+}
+
+fn circular_theme_btn(ui: &mut egui::Ui, pal: &DexPalette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let bg = if resp.hovered() {
+        pal.win_btn_hover
+    } else {
+        pal.win_btn_bg
+    };
+    let p = ui.painter();
+    let c = rect.center();
+    p.circle_filled(c, 13.5, bg);
+    let st = Stroke::new(1.5, pal.win_btn_glyph);
+    if pal.dark {
+        // Sun icon
+        p.circle_stroke(c, 3.6, st);
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            let (s, cs) = a.sin_cos();
+            p.line_segment(
+                [
+                    Pos2::new(c.x + cs * 5.6, c.y + s * 5.6),
+                    Pos2::new(c.x + cs * 7.4, c.y + s * 7.4),
+                ],
+                st,
+            );
+        }
+    } else {
+        // Crescent moon
+        p.circle_filled(c, 5.2, pal.win_btn_glyph);
+        p.circle_filled(Pos2::new(c.x + 2.6, c.y - 1.8), 4.6, bg);
+    }
+    resp
+}
+
+#[derive(Clone, Copy)]
+enum NavGlyph {
+    Back,
+    Home,
+    Recents,
+}
+
+fn dock_nav_btn(ui: &mut egui::Ui, kind: NavGlyph, pal: &DexPalette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    if resp.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), pal.accent);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), pal.pill_hover);
+    }
+    let p = ui.painter();
+    let c = rect.center();
+    let fg = if resp.is_pointer_button_down_on() {
+        Color32::WHITE
+    } else {
+        pal.text
+    };
+    let st = Stroke::new(1.7, fg);
+    match kind {
+        NavGlyph::Back => {
+            p.line_segment([Pos2::new(c.x + 2.5, c.y - 5.0), Pos2::new(c.x - 3.0, c.y)], st);
+            p.line_segment([Pos2::new(c.x - 3.0, c.y), Pos2::new(c.x + 2.5, c.y + 5.0)], st);
+        }
+        NavGlyph::Home => {
+            p.circle_stroke(c, 5.2, st);
+        }
+        NavGlyph::Recents => {
+            let r = Rect::from_center_size(c, Vec2::splat(10.0));
+            p.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+        }
+    }
+    resp
+}
+
+#[derive(Clone, Copy)]
+enum TrayGlyph {
+    Phone,
+    Sms,
+    Wifi,
+    Sliders,
+    Bell,
+    Gear,
+}
+
+fn dock_tray_icon_btn(
+    ui: &mut egui::Ui,
+    kind: TrayGlyph,
+    active: bool,
+    badge: Option<usize>,
+    pal: &DexPalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let bg = if active {
+        pal.accent
+    } else if resp.hovered() {
+        pal.pill_hover
+    } else {
+        pal.pill_bg
+    };
+    let fg = if active { Color32::WHITE } else { pal.text };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(11), bg);
+    let c = rect.center();
+    let st = Stroke::new(1.6, fg);
+
+    match kind {
+        TrayGlyph::Phone => {
+            // Crisp handset glyph
+            let pts = vec![
+                Pos2::new(c.x - 5.5, c.y - 5.0),
+                Pos2::new(c.x - 2.5, c.y - 6.0),
+                Pos2::new(c.x - 1.0, c.y - 2.5),
+                Pos2::new(c.x - 2.5, c.y - 1.0),
+                Pos2::new(c.x + 1.0, c.y + 2.5),
+                Pos2::new(c.x + 2.5, c.y + 1.0),
+                Pos2::new(c.x + 6.0, c.y + 2.5),
+                Pos2::new(c.x + 5.0, c.y + 5.5),
+                Pos2::new(c.x + 1.0, c.y + 5.5),
+                Pos2::new(c.x - 5.5, c.y - 1.0),
+                Pos2::new(c.x - 5.5, c.y - 5.0),
+            ];
+            p.add(egui::Shape::line(pts, st));
+        }
+        TrayGlyph::Sms => {
+            let bubble = Rect::from_center_size(Pos2::new(c.x, c.y - 1.0), Vec2::new(13.0, 10.0));
+            p.rect_stroke(bubble, CornerRadius::same(3), st, egui::StrokeKind::Middle);
+            p.line_segment(
+                [Pos2::new(c.x - 3.5, c.y + 4.0), Pos2::new(c.x - 5.5, c.y + 7.0)],
+                st,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 5.5, c.y + 7.0), Pos2::new(c.x - 0.5, c.y + 4.0)],
+                st,
+            );
+        }
+        TrayGlyph::Wifi => {
+            p.circle_filled(Pos2::new(c.x, c.y + 4.5), 1.6, fg);
+            paint_arc(p, Pos2::new(c.x, c.y + 4.5), 5.0, -2.4, -0.74, st);
+            paint_arc(p, Pos2::new(c.x, c.y + 4.5), 9.0, -2.35, -0.79, st);
+        }
+        TrayGlyph::Sliders => {
+            for (dy, knob_x) in [(-4.0, -2.5), (0.0, 3.0), (4.0, -1.0)] {
+                p.line_segment([Pos2::new(c.x - 6.5, c.y + dy), Pos2::new(c.x + 6.5, c.y + dy)], st);
+                p.circle_filled(Pos2::new(c.x + knob_x, c.y + dy), 2.1, fg);
+            }
+        }
+        TrayGlyph::Bell => {
+            let body = Rect::from_center_size(Pos2::new(c.x, c.y - 0.5), Vec2::new(9.5, 10.5));
+            p.rect_stroke(body, CornerRadius::same(4), st, egui::StrokeKind::Middle);
+            p.line_segment([Pos2::new(c.x - 6.5, c.y + 4.8), Pos2::new(c.x + 6.5, c.y + 4.8)], st);
+            p.circle_filled(Pos2::new(c.x, c.y + 6.5), 1.4, fg);
+        }
+        TrayGlyph::Gear => {
+            p.circle_stroke(c, 4.2, st);
+            for i in 0..6 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_3;
+                let (s, cs) = a.sin_cos();
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + cs * 5.4, c.y + s * 5.4),
+                        Pos2::new(c.x + cs * 7.2, c.y + s * 7.2),
+                    ],
+                    st,
+                );
+            }
+        }
+    }
+
+    if let Some(count) = badge {
+        let bpos = Pos2::new(rect.right() - 5.0, rect.top() + 5.0);
+        p.circle_filled(bpos, 6.5, pal.accent);
+        let txt = if count > 9 {
+            "9+".to_string()
+        } else {
+            count.to_string()
+        };
+        p.text(
+            bpos,
+            egui::Align2::CENTER_CENTER,
+            txt,
+            egui::FontId::proportional(8.5),
+            Color32::WHITE,
+        );
+    }
+
+    resp
+}
+
+fn paint_arc(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    start_rad: f32,
+    end_rad: f32,
+    stroke: Stroke,
+) {
+    let steps = 10;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = start_rad + (end_rad - start_rad) * t;
+            Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+fn paint_search_glyph(ui: &mut egui::Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    let c = Pos2::new(r.center().x - 1.5, r.center().y - 1.5);
+    let st = Stroke::new(1.6, color);
+    ui.painter().circle_stroke(c, 4.5, st);
+    ui.painter()
+        .line_segment([Pos2::new(c.x + 3.4, c.y + 3.4), Pos2::new(c.x + 6.8, c.y + 6.8)], st);
+}
+
+fn header_action_pill<'a>(label: &'a str, primary: bool, pal: &DexPalette) -> egui::Button<'a> {
+    egui::Button::new(
+        RichText::new(label)
+            .size(12.0)
+            .color(if primary { Color32::WHITE } else { pal.text }),
+    )
+    .min_size(Vec2::new(0.0, 28.0))
+    .corner_radius(CornerRadius::same(14))
+    .fill(if primary { pal.accent } else { pal.pill_bg })
+}
+
+fn segment_pill<'a>(label: &'a str, active: bool, pal: &DexPalette) -> egui::Button<'a> {
+    egui::Button::new(
+        RichText::new(label)
+            .size(12.0)
+            .color(if active { Color32::WHITE } else { pal.text }),
+    )
+    .min_size(Vec2::new(0.0, 28.0))
+    .corner_radius(CornerRadius::same(14))
+    .fill(if active { pal.accent } else { pal.pill_bg })
+}
+
+fn handle_frameless_resize(ctx: &egui::Context, rect: Rect) {
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_max {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let m = 6.0;
+    let left = pos.x <= rect.left() + m;
+    let right = pos.x >= rect.right() - m;
+    let top = pos.y <= rect.top() + m;
+    let bottom = pos.y >= rect.bottom() - m;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn app_group_icon_slot(
+    textures: &HashMap<String, TextureHandle>,
+    ui: &mut egui::Ui,
+    package: &str,
+    label: &str,
+    size: f32,
+    is_active: bool,
+    is_running: bool,
+    notif_count: usize,
+    pal: &DexPalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let draw_rect = if resp.hovered() {
+        rect.expand(1.5)
+    } else {
+        rect
+    };
+
+    if let Some(tex) = textures.get(package) {
+        ui.painter().image(
+            tex.id(),
+            draw_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let bg = color_from_package(package);
+        ui.painter()
+            .rect_filled(draw_rect, CornerRadius::same(11), bg);
+        let initials: String = label
+            .split_whitespace()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .collect::<String>()
+            .to_uppercase();
+        ui.painter().text(
+            draw_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            if initials.is_empty() { "A" } else { &initials },
+            egui::FontId::proportional(size * 0.40),
+            Color32::WHITE,
+        );
+    }
+
+    // Active highlight ring / running indicator dot underneath
+    if is_active {
+        ui.painter().rect_stroke(
+            draw_rect.expand(1.5),
+            CornerRadius::same(12),
+            Stroke::new(2.2, pal.accent),
+            egui::StrokeKind::Outside,
+        );
+    } else if is_running {
+        ui.painter().circle_filled(
+            Pos2::new(rect.center().x, rect.bottom() + 2.5),
+            2.2,
+            Color32::WHITE,
+        );
+    }
+
+    // Red circular notification badge (matching the tablet dock screenshot!)
+    if notif_count > 0 {
+        let badge_c = Pos2::new(draw_rect.right() - 2.0, draw_rect.top() + 2.0);
+        ui.painter()
+            .circle_filled(badge_c, 7.5, Color32::from_rgb(239, 68, 68));
+        let txt = if notif_count > 9 {
+            "9+".to_string()
+        } else {
+            notif_count.to_string()
+        };
+        ui.painter().text(
+            badge_c,
+            egui::Align2::CENTER_CENTER,
+            txt,
+            egui::FontId::proportional(9.5),
+            Color32::WHITE,
+        );
+    }
+
+    resp
+}
+
+fn draw_app_icon_map(
+    textures: &HashMap<String, TextureHandle>,
+    ui: &mut egui::Ui,
+    package: &str,
+    label: &str,
+    size: f32,
+    radius: u8,
+) {
+    if let Some(tex) = textures.get(package) {
+        ui.add(
+            egui::Image::new(egui::load::SizedTexture::new(tex.id(), Vec2::splat(size)))
+                .corner_radius(CornerRadius::same(radius)),
+        );
+    } else {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        let bg = color_from_package(package);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(radius), bg);
+        let initials: String = label
+            .split_whitespace()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .collect::<String>()
+            .to_uppercase();
+        let glyph = if initials.is_empty() {
+            "A".to_string()
+        } else {
+            initials
+        };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::proportional(size * 0.40),
+            Color32::WHITE,
+        );
+    }
+}
+
+fn render_floating_toast(
+    ctx: &egui::Context,
+    full_rect: Rect,
+    toast: &StatusToast,
+    pal: &DexPalette,
+) {
+    let accent = match toast.kind {
+        ToastKind::Success => pal.ok,
+        ToastKind::Error => pal.err,
+        ToastKind::Info => pal.accent,
+    };
+    egui::Area::new(egui::Id::new("dex_toast"))
+        .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            let max_w = (full_rect.width() * 0.65).max(260.0);
+            Frame::new()
+                .fill(pal.glass_bg)
+                .stroke(Stroke::new(1.2, accent))
+                .corner_radius(CornerRadius::same(16))
+                .shadow(pal.shadow)
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.label(RichText::new(&toast.message).size(12.5).color(accent));
+                });
+        });
+}
+
+fn paint_dex_wallpaper(painter: &egui::Painter, rect: Rect, dark: bool) {
+    let bands = 32;
+    let band_h = rect.height() / bands as f32;
+    let (top_c, mid_c, bot_c) = if dark {
+        (
+            [7.0_f32, 11.0, 22.0],
+            [14.0_f32, 23.0, 46.0],
+            [6.0_f32, 9.0, 18.0],
+        )
+    } else {
+        (
+            [236.0_f32, 242.0, 252.0],
+            [247.0_f32, 250.0, 255.0],
+            [230.0_f32, 238.0, 250.0],
+        )
+    };
+
+    for i in 0..bands {
+        let t = i as f32 / (bands - 1) as f32;
+        let c = if t < 0.5 {
+            lerp_rgb(top_c, mid_c, t * 2.0)
+        } else {
+            lerp_rgb(mid_c, bot_c, (t - 0.5) * 2.0)
+        };
+        let r = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + i as f32 * band_h),
+            Pos2::new(rect.right(), rect.top() + (i + 1) as f32 * band_h + 1.0),
+        );
+        painter.rect_filled(r, CornerRadius::ZERO, c);
+    }
+
+    // Layered soft One UI 7 mesh glow
+    let orbs = if dark {
+        [
+            (0.82, 0.22, 0.44, Color32::from_rgba_unmultiplied(59, 130, 246, 26)),
+            (0.76, 0.30, 0.26, Color32::from_rgba_unmultiplied(99, 102, 241, 22)),
+            (0.18, 0.80, 0.38, Color32::from_rgba_unmultiplied(14, 165, 233, 18)),
+        ]
+    } else {
+        [
+            (0.82, 0.22, 0.44, Color32::from_rgba_unmultiplied(59, 130, 246, 20)),
+            (0.76, 0.30, 0.26, Color32::from_rgba_unmultiplied(129, 140, 248, 16)),
+            (0.18, 0.80, 0.38, Color32::from_rgba_unmultiplied(56, 189, 248, 16)),
+        ]
+    };
+    for (fx, fy, fr, col) in orbs {
+        painter.circle_filled(
+            Pos2::new(rect.left() + rect.width() * fx, rect.top() + rect.height() * fy),
+            rect.height() * fr,
+            col,
+        );
+    }
+}
+
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> Color32 {
+    Color32::from_rgb(
+        (a[0] + (b[0] - a[0]) * t) as u8,
+        (a[1] + (b[1] - a[1]) * t) as u8,
+        (a[2] + (b[2] - a[2]) * t) as u8,
+    )
+}
+
+fn color_from_package(pkg: &str) -> Color32 {
+    let palette = [
+        Color32::from_rgb(37, 99, 235),
+        Color32::from_rgb(16, 185, 129),
+        Color32::from_rgb(124, 58, 237),
+        Color32::from_rgb(234, 88, 12),
+        Color32::from_rgb(219, 39, 119),
+        Color32::from_rgb(14, 165, 233),
+        Color32::from_rgb(202, 138, 4),
+        Color32::from_rgb(79, 70, 229),
+    ];
+    let hash = pkg
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    palette[hash % palette.len()]
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MediaGlyph {
+    Prev,
+    Play,
+    Pause,
+    Next,
+}
+
+fn media_ctrl_btn(ui: &mut egui::Ui, kind: MediaGlyph, primary: bool) -> egui::Response {
+    let size = if primary { 36.0 } else { 28.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let p = ui.painter();
+    let c = rect.center();
+
+    if primary {
+        let bg = if resp.hovered() {
+            Color32::from_rgb(216, 194, 255)
+        } else {
+            Color32::from_rgb(203, 179, 252) // One UI lavender circle
+        };
+        p.circle_filled(c, size * 0.5, bg);
+    } else if resp.hovered() {
+        p.circle_filled(
+            c,
+            size * 0.5,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+        );
+    }
+
+    let fg = if primary {
+        Color32::from_rgb(20, 18, 32)
+    } else {
+        Color32::WHITE
+    };
+
+    match kind {
+        MediaGlyph::Play => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 4.0, c.y - 6.0),
+                    Pos2::new(c.x - 4.0, c.y + 6.0),
+                    Pos2::new(c.x + 6.5, c.y),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        MediaGlyph::Pause => {
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x - 3.2, c.y), Vec2::new(3.0, 12.0)),
+                CornerRadius::same(1),
+                fg,
+            );
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x + 3.2, c.y), Vec2::new(3.0, 12.0)),
+                CornerRadius::same(1),
+                fg,
+            );
+        }
+        MediaGlyph::Prev => {
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x - 5.0, c.y), Vec2::new(2.2, 10.5)),
+                CornerRadius::same(1),
+                fg,
+            );
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x + 5.5, c.y - 5.2),
+                    Pos2::new(c.x + 5.5, c.y + 5.2),
+                    Pos2::new(c.x - 2.5, c.y),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        MediaGlyph::Next => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 5.5, c.y - 5.2),
+                    Pos2::new(c.x - 5.5, c.y + 5.2),
+                    Pos2::new(c.x + 2.5, c.y),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x + 5.0, c.y), Vec2::new(2.2, 10.5)),
+                CornerRadius::same(1),
+                fg,
+            );
+        }
+    }
+
+    resp
+}
+
+#[derive(Clone, Copy)]
+enum QsGlyph {
+    Wifi,
+    Bluetooth,
+    Mute,
+    Signal,
+    Airplane,
+    Rotate,
+    Pin,
+    Screen,
+    Record,
+}
+
+fn oneui_wide_pill(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    sub: &str,
+    active: bool,
+    glyph: QsGlyph,
+    pal: &DexPalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
+    let bg = if resp.hovered() {
+        pal.pill_hover
+    } else {
+        pal.glass_card
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(28), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(28),
+        pal.glass_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let circle_center = Pos2::new(rect.left() + 28.0, rect.center().y);
+    let (circ_bg, icon_fg) = if active {
+        (Color32::WHITE, Color32::from_rgb(17, 24, 39))
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, if pal.dark { 22 } else { 36 }),
+            pal.text,
+        )
+    };
+    p.circle_filled(circle_center, 18.0, circ_bg);
+    paint_qs_glyph(p, circle_center, glyph, icon_fg);
+
+    p.text(
+        Pos2::new(rect.left() + 56.0, rect.center().y - 7.5),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(13.0),
+        pal.text,
+    );
+    p.text(
+        Pos2::new(rect.left() + 56.0, rect.center().y + 8.5),
+        egui::Align2::LEFT_CENTER,
+        sub,
+        egui::FontId::proportional(11.0),
+        pal.muted,
+    );
+    resp
+}
+
+fn oneui_circle_tile(
+    ui: &mut egui::Ui,
+    cell_w: f32,
+    label: &str,
+    active: bool,
+    glyph: QsGlyph,
+    pal: &DexPalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, 72.0), Sense::click());
+    let p = ui.painter();
+    let circle_c = Pos2::new(rect.center().x, rect.top() + 26.0);
+
+    let (circ_bg, icon_fg) = if active {
+        if matches!(glyph, QsGlyph::Record) {
+            (Color32::from_rgb(239, 68, 68), Color32::WHITE)
+        } else {
+            (Color32::WHITE, Color32::from_rgb(17, 24, 39))
+        }
+    } else if resp.hovered() {
+        (pal.pill_hover, pal.text)
+    } else {
+        (pal.glass_card, pal.text)
+    };
+    p.circle_filled(circle_c, 23.0, circ_bg);
+    paint_qs_glyph(p, circle_c, glyph, icon_fg);
+
+    p.text(
+        Pos2::new(rect.center().x, rect.bottom() - 10.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.0),
+        pal.text,
+    );
+    resp
+}
+
+fn paint_qs_glyph(p: &egui::Painter, c: Pos2, glyph: QsGlyph, fg: Color32) {
+    let st = Stroke::new(1.7, fg);
+    match glyph {
+        QsGlyph::Wifi => {
+            p.circle_filled(Pos2::new(c.x, c.y + 5.0), 1.8, fg);
+            paint_arc(p, Pos2::new(c.x, c.y + 5.0), 5.5, -2.4, -0.74, st);
+            paint_arc(p, Pos2::new(c.x, c.y + 5.0), 9.8, -2.35, -0.79, st);
+        }
+        QsGlyph::Bluetooth => {
+            let pts = vec![
+                Pos2::new(c.x - 4.0, c.y - 3.5),
+                Pos2::new(c.x + 4.0, c.y + 3.5),
+                Pos2::new(c.x, c.y + 7.5),
+                Pos2::new(c.x, c.y - 7.5),
+                Pos2::new(c.x + 4.0, c.y - 3.5),
+                Pos2::new(c.x - 4.0, c.y + 3.5),
+            ];
+            p.add(egui::Shape::line(pts, st));
+        }
+        QsGlyph::Mute => {
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x - 4.0, c.y), Vec2::new(4.0, 6.0)),
+                CornerRadius::same(1),
+                fg,
+            );
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 2.0, c.y - 3.0),
+                    Pos2::new(c.x + 3.5, c.y - 7.0),
+                    Pos2::new(c.x + 3.5, c.y + 7.0),
+                    Pos2::new(c.x - 2.0, c.y + 3.0),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        QsGlyph::Signal => {
+            for (i, h) in [4.0, 7.5, 11.0, 14.5].iter().enumerate() {
+                let x = c.x - 6.0 + i as f32 * 4.0;
+                p.line_segment(
+                    [Pos2::new(x, c.y + 7.0), Pos2::new(x, c.y + 7.0 - h)],
+                    Stroke::new(2.2, fg),
+                );
+            }
+        }
+        QsGlyph::Airplane => {
+            p.line_segment([Pos2::new(c.x, c.y - 7.5), Pos2::new(c.x, c.y + 7.5)], Stroke::new(2.2, fg));
+            p.line_segment([Pos2::new(c.x - 7.5, c.y + 1.0), Pos2::new(c.x + 7.5, c.y + 1.0)], Stroke::new(2.2, fg));
+            p.line_segment([Pos2::new(c.x - 3.5, c.y + 6.5), Pos2::new(c.x + 3.5, c.y + 6.5)], Stroke::new(1.8, fg));
+        }
+        QsGlyph::Rotate => {
+            paint_arc(p, c, 6.5, -2.5, 0.4, st);
+            paint_arc(p, c, 6.5, 0.7, 3.4, st);
+        }
+        QsGlyph::Pin => {
+            p.circle_stroke(Pos2::new(c.x, c.y - 2.5), 4.8, st);
+            p.circle_filled(Pos2::new(c.x, c.y - 2.5), 1.8, fg);
+            p.line_segment([Pos2::new(c.x - 3.5, c.y + 1.0), Pos2::new(c.x, c.y + 7.5)], st);
+            p.line_segment([Pos2::new(c.x + 3.5, c.y + 1.0), Pos2::new(c.x, c.y + 7.5)], st);
+        }
+        QsGlyph::Screen => {
+            let r = Rect::from_center_size(Pos2::new(c.x, c.y - 1.5), Vec2::new(14.0, 9.5));
+            p.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            p.line_segment([Pos2::new(c.x - 4.0, c.y + 6.0), Pos2::new(c.x + 4.0, c.y + 6.0)], st);
+        }
+        QsGlyph::Record => {
+            p.circle_stroke(c, 7.0, st);
+            p.circle_filled(c, 3.6, fg);
+        }
+    }
+}

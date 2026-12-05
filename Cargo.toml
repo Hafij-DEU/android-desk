@@ -1,0 +1,28 @@
+[package]
+name = "android-desk"
+version = "0.5.3"
+edition = "2021"
+description = "Open-source DeX-style Android desktop workspace in Rust using scrcpy 3.x and ADB"
+license = "MIT"
+authors = ["Md Hafijur Rahman <mdhafijur.rahman@ogr.deu.edu.tr>"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+# glow (OpenGL) backend keeps binary size and RAM footprint minimal.
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "links", "wayland", "x11"] }
+egui = "0.36"
+env_logger = "0.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
+jiff = "1"
+log = "0.4"
+openh264 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"

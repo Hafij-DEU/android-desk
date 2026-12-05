@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Android Desk
+GenericName=Android Desktop Workspace
+Comment=Run Android apps in resizable desktop windows over USB or Wi-Fi ADB
+Exec=android-desk
+Icon=/usr/share/icons/hicolor/256x256/apps/android-desk.png
+Terminal=false
+Categories=Utility;System;
+Keywords=android;dex;scrcpy;adb;mirror;window;
+StartupWMClass=android-desk

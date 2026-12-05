@@ -1,0 +1,16 @@
+Android Desk — Third-Party Licenses
+===================================
+
+1. scrcpy & scrcpy-server (v3.3.4)
+   Copyright (C) 2018 Genymobile
+   Copyright (C) 2018-2025 Romain Vimont
+   Licensed under the Apache License, Version 2.0
+   https://github.com/Genymobile/scrcpy
+
+2. OpenH264 (via openh264 Rust crate)
+   Copyright (c) 2013, Cisco Systems
+   Licensed under the BSD 2-Clause License
+
+3. Inter Font
+   Copyright (c) 2016-2024 The Inter Project Authors
+   Licensed under the SIL Open Font License 1.1
