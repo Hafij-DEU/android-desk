@@ -56,6 +56,73 @@ pub fn is_device_awake(adb: &Path, serial: &str) -> Option<bool> {
     None
 }
 
+pub const COMPANION_PACKAGE: &str = "com.androiddesk.companion";
+const BUNDLED_COMPANION_APK: &[u8] = include_bytes!("../assets/runtime/android-desk-companion.apk");
+
+pub fn is_companion_installed(adb: &Path, serial: &str) -> bool {
+    run_adb_shell(adb, serial, &["pm", "path", COMPANION_PACKAGE])
+        .map(|s| s.contains("package:"))
+        .unwrap_or(false)
+}
+
+pub fn install_companion_apk(adb: &Path, serial: &str) -> Result<()> {
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("android-desk");
+    std::fs::create_dir_all(&dir).context("failed to create cache directory for companion APK")?;
+    let apk_path = dir.join("android-desk-companion.apk");
+    std::fs::write(&apk_path, BUNDLED_COMPANION_APK)
+        .context("failed to write bundled companion APK")?;
+
+    let path_str = apk_path.to_string_lossy().to_string();
+    let out = run_adb(adb, &["-s", serial, "install", "-r", &path_str])?;
+    if !out.contains("Success") {
+        bail!("ADB install did not report Success: {}", out.trim());
+    }
+    // Launch companion once so the bridge service starts immediately
+    let _ = open_companion_app(adb, serial);
+    Ok(())
+}
+
+pub fn uninstall_companion_apk(adb: &Path, serial: &str) -> Result<()> {
+    let out = run_adb(adb, &["-s", serial, "uninstall", COMPANION_PACKAGE])?;
+    if !out.contains("Success") {
+        bail!("Uninstall failed: {}", out.trim());
+    }
+    Ok(())
+}
+
+pub fn open_companion_app(adb: &Path, serial: &str) -> Result<()> {
+    wake_and_dismiss_keyguard(adb, serial);
+    run_adb_shell(
+        adb,
+        serial,
+        &[
+            "am",
+            "start",
+            "-n",
+            "com.androiddesk.companion/.MainActivity",
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn ping_companion(adb: &Path, serial: &str) -> Result<()> {
+    run_adb_shell(
+        adb,
+        serial,
+        &[
+            "am",
+            "start-foreground-service",
+            "-a",
+            "com.androiddesk.companion.PING",
+            "-n",
+            "com.androiddesk.companion/.BridgeService",
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn list_devices(adb: &Path) -> Result<Vec<AdbDevice>> {
     let out = run_adb(adb, &["devices", "-l"])?;
     let mut devices = parse_devices_output(&out);

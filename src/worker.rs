@@ -39,6 +39,8 @@ pub struct SharedState {
     pub embedded_tabs: Vec<EmbeddedTabView>,
     pub active_tab_id: Option<u64>,
     pub recording: bool,
+    pub companion_installed: Option<bool>,
+    pub companion_busy: bool,
     pub config: PersistedConfig,
     pub toast: Option<StatusToast>,
     pub activity_log: Vec<String>,
@@ -929,6 +931,103 @@ fn handle_command(
                 }
             }
         }
+        WorkerCommand::InstallCompanion { serial } => {
+            let adb_path = {
+                let mut st = state.lock().unwrap();
+                st.companion_busy = true;
+                st.set_toast(ToastKind::Info, "Installing Android Desk Companion APK...");
+                st.tools.adb_path.clone()
+            };
+            request_repaint(repaint_ctx);
+            let state_bg = Arc::clone(state);
+            let repaint_bg = Arc::clone(repaint_ctx);
+            thread::spawn(move || {
+                if let Some(adb_bin) = adb_path {
+                    match adb::install_companion_apk(&adb_bin, &serial) {
+                        Ok(()) => {
+                            let mut st = state_bg.lock().unwrap();
+                            st.companion_busy = false;
+                            st.companion_installed = Some(true);
+                            st.set_toast(
+                                ToastKind::Success,
+                                "Android Desk Companion installed & started on phone",
+                            );
+                        }
+                        Err(e) => {
+                            let mut st = state_bg.lock().unwrap();
+                            st.companion_busy = false;
+                            st.set_toast(
+                                ToastKind::Error,
+                                format!("Companion install failed: {e}"),
+                            );
+                        }
+                    }
+                } else {
+                    state_bg.lock().unwrap().companion_busy = false;
+                }
+                request_repaint(&repaint_bg);
+            });
+        }
+        WorkerCommand::UninstallCompanion { serial } => {
+            let adb_path = {
+                let mut st = state.lock().unwrap();
+                st.companion_busy = true;
+                st.tools.adb_path.clone()
+            };
+            request_repaint(repaint_ctx);
+            let state_bg = Arc::clone(state);
+            let repaint_bg = Arc::clone(repaint_ctx);
+            thread::spawn(move || {
+                if let Some(adb_bin) = adb_path {
+                    match adb::uninstall_companion_apk(&adb_bin, &serial) {
+                        Ok(()) => {
+                            let mut st = state_bg.lock().unwrap();
+                            st.companion_busy = false;
+                            st.companion_installed = Some(false);
+                            st.set_toast(ToastKind::Info, "Android Desk Companion uninstalled");
+                        }
+                        Err(e) => {
+                            let mut st = state_bg.lock().unwrap();
+                            st.companion_busy = false;
+                            st.set_toast(ToastKind::Error, format!("Uninstall failed: {e}"));
+                        }
+                    }
+                } else {
+                    state_bg.lock().unwrap().companion_busy = false;
+                }
+                request_repaint(&repaint_bg);
+            });
+        }
+        WorkerCommand::OpenCompanion { serial } => {
+            let adb_path = state.lock().unwrap().tools.adb_path.clone();
+            if let Some(adb_bin) = adb_path {
+                match adb::open_companion_app(&adb_bin, &serial) {
+                    Ok(()) => state
+                        .lock()
+                        .unwrap()
+                        .set_toast(ToastKind::Info, "Opened Android Desk Companion on phone"),
+                    Err(e) => state
+                        .lock()
+                        .unwrap()
+                        .set_toast(ToastKind::Error, format!("Could not open companion: {e}")),
+                }
+            }
+        }
+        WorkerCommand::PingCompanion { serial } => {
+            let adb_path = state.lock().unwrap().tools.adb_path.clone();
+            if let Some(adb_bin) = adb_path {
+                match adb::ping_companion(&adb_bin, &serial) {
+                    Ok(()) => state
+                        .lock()
+                        .unwrap()
+                        .set_toast(ToastKind::Success, "Pinged phone via Companion"),
+                    Err(e) => state
+                        .lock()
+                        .unwrap()
+                        .set_toast(ToastKind::Error, format!("Ping failed: {e}")),
+                }
+            }
+        }
         WorkerCommand::UpdateConfig(cfg) => {
             let paths_changed = {
                 let mut st = state.lock().unwrap();
@@ -1148,12 +1247,14 @@ fn refresh_device_data(state: &Arc<Mutex<SharedState>>, serial: &str) {
     let telemetry = adb::fetch_telemetry(&adb_bin, serial);
     let media = adb::fetch_media_session(&adb_bin, serial);
     let notifications = adb::fetch_notifications(&adb_bin, serial);
+    let companion_installed = Some(adb::is_companion_installed(&adb_bin, serial));
 
     let mut st = state.lock().unwrap();
     if st.selected_serial.as_deref() == Some(serial) {
         st.telemetry = telemetry;
         st.media = media;
         st.notifications = notifications;
+        st.companion_installed = companion_installed;
     }
 }
 

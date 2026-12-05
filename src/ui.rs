@@ -262,6 +262,8 @@ struct UiSnapshot {
     embedded_tabs: Vec<EmbeddedTabView>,
     worker_active_tab: Option<u64>,
     recording: bool,
+    companion_installed: Option<bool>,
+    companion_busy: bool,
     config: PersistedConfig,
     toast: Option<StatusToast>,
     activity_log: Vec<String>,
@@ -369,6 +371,8 @@ impl AndroidDeskApp {
             embedded_tabs: st.embedded_tabs.clone(),
             worker_active_tab: st.active_tab_id,
             recording: st.recording,
+            companion_installed: st.companion_installed,
+            companion_busy: st.companion_busy,
             config: st.config.clone(),
             toast: st.toast.clone(),
             activity_log: st.activity_log.clone(),
@@ -3830,7 +3834,103 @@ impl AndroidDeskApp {
                 if close {
                     self.overlay = DexOverlay::None;
                 }
-                ui.add_space(12.0);
+                ui.add_space(10.0);
+
+                // Android Companion App direct one-click installer card
+                if let Some(dev) = snap.selected_device.as_ref().filter(|d| d.state.is_ready()) {
+                    Frame::new()
+                        .fill(pal.glass_card)
+                        .stroke(pal.glass_stroke)
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Android Companion App")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (badge_txt, badge_col) = if snap.companion_busy {
+                                        ("Working...", pal.warn)
+                                    } else if snap.companion_installed == Some(true) {
+                                        ("Installed", pal.ok)
+                                    } else {
+                                        ("Optional · 25 KB", pal.muted)
+                                    };
+                                    ui.label(
+                                        RichText::new(badge_txt)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(badge_col),
+                                    );
+                                });
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(
+                                    "Quick Wi-Fi IP copy, Wireless Debugging shortcut, keep-awake bridge & phone ping.",
+                                )
+                                .size(11.0)
+                                .color(pal.muted),
+                            );
+                            ui.add_space(8.0);
+                            ui.add_enabled_ui(!snap.companion_busy, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if snap.companion_installed == Some(true) {
+                                        if ui
+                                            .add(header_action_pill("Open on Phone", true, pal))
+                                            .clicked()
+                                        {
+                                            backend.send(WorkerCommand::OpenCompanion {
+                                                serial: dev.serial.clone(),
+                                            });
+                                        }
+                                        if ui
+                                            .add(header_action_pill("Ping Phone", false, pal))
+                                            .clicked()
+                                        {
+                                            backend.send(WorkerCommand::PingCompanion {
+                                                serial: dev.serial.clone(),
+                                            });
+                                        }
+                                        if ui
+                                            .add(header_action_pill("Reinstall", false, pal))
+                                            .clicked()
+                                        {
+                                            backend.send(WorkerCommand::InstallCompanion {
+                                                serial: dev.serial.clone(),
+                                            });
+                                        }
+                                        if ui
+                                            .add(header_action_pill("Uninstall", false, pal))
+                                            .clicked()
+                                        {
+                                            backend.send(WorkerCommand::UninstallCompanion {
+                                                serial: dev.serial.clone(),
+                                            });
+                                        }
+                                    } else if ui
+                                        .add(header_action_pill(
+                                            "Install Companion App",
+                                            true,
+                                            pal,
+                                        ))
+                                        .on_hover_text(
+                                            "Install Android Desk Companion directly to your connected phone",
+                                        )
+                                        .clicked()
+                                    {
+                                        backend.send(WorkerCommand::InstallCompanion {
+                                            serial: dev.serial.clone(),
+                                        });
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
 
                 // Section header + amber "+ Add New Device" button
                 let mut toggle_add = false;

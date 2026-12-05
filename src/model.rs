@@ -482,6 +482,18 @@ pub enum WorkerCommand {
     DisconnectWifi {
         endpoint: String,
     },
+    InstallCompanion {
+        serial: String,
+    },
+    UninstallCompanion {
+        serial: String,
+    },
+    OpenCompanion {
+        serial: String,
+    },
+    PingCompanion {
+        serial: String,
+    },
     UpdateConfig(PersistedConfig),
     Shutdown,
 }

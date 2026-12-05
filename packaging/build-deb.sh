@@ -28,6 +28,7 @@ mkdir -p \
 install -m 755 "$BIN" "$STAGE/usr/bin/android-desk"
 install -m 755 "$ROOT/assets/runtime/scrcpy" "$STAGE/usr/lib/android-desk/scrcpy"
 install -m 644 "$ROOT/assets/runtime/scrcpy-server" "$STAGE/usr/lib/android-desk/scrcpy-server"
+install -m 644 "$ROOT/assets/runtime/android-desk-companion.apk" "$STAGE/usr/lib/android-desk/android-desk-companion.apk"
 install -m 644 "$ROOT/packaging/THIRD_PARTY_LICENSES.txt" "$STAGE/usr/share/doc/android-desk/THIRD_PARTY_LICENSES.txt"
 install -m 644 "$ROOT/packaging/android-desk.desktop" "$STAGE/usr/share/applications/android-desk.desktop"
 install -m 644 "$ROOT/packaging/android-desk.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/android-desk.svg"
