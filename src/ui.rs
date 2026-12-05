@@ -564,7 +564,7 @@ impl AndroidDeskApp {
 
         // Explicit non-overlapping left and right rects (mathematically cannot collide)
         let right_w = if active_tab.is_some() {
-            500.0_f32.min(inner.width() * 0.50)
+            596.0_f32.min(inner.width() * 0.58)
         } else {
             154.0
         };
@@ -802,7 +802,7 @@ impl AndroidDeskApp {
                     }
                     let formats = [
                         (
-                            "Land",
+                            "Landscape",
                             WindowPreset {
                                 id: "desktop_hd".into(),
                                 name: "Landscape HD".into(),
@@ -813,7 +813,7 @@ impl AndroidDeskApp {
                             },
                         ),
                         (
-                            "Mid",
+                            "Compact",
                             WindowPreset {
                                 id: "compact".into(),
                                 name: "Compact".into(),
@@ -824,7 +824,7 @@ impl AndroidDeskApp {
                             },
                         ),
                         (
-                            "Port",
+                            "Portrait",
                             WindowPreset {
                                 id: "phone".into(),
                                 name: "Phone Portrait".into(),
@@ -1235,24 +1235,32 @@ impl AndroidDeskApp {
                     });
                 });
 
-                // 3. RIGHT ZONE (Ubuntu System Tray style): Comms + Quick + Battery Pill + Clock + Bell
+                // 3. RIGHT ZONE (Ubuntu System Tray style): Comms + Quick + Battery Pill + Bell + Clock
                 ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                    ui.set_clip_rect(right_rect);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
+                        // Fixed-size painted Clock & Date so right_to_left stays flush to the right edge
                         let now = jiff::ZonedDateTime::now();
                         let time_str = now.strftime("%I:%M %p").to_string();
                         let date_str = now.strftime("%d/%m/%Y").to_string();
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = -1.0;
-                            ui.label(
-                                RichText::new(time_str)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(pal.text),
-                            );
-                            ui.label(RichText::new(date_str).size(9.5).color(pal.muted));
-                        });
+                        let (clk_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(72.0, 32.0), Sense::hover());
+                        ui.painter().text(
+                            Pos2::new(clk_rect.center().x, clk_rect.top() + 9.0),
+                            egui::Align2::CENTER_CENTER,
+                            time_str,
+                            egui::FontId::proportional(11.5),
+                            pal.text,
+                        );
+                        ui.painter().text(
+                            Pos2::new(clk_rect.center().x, clk_rect.bottom() - 7.5),
+                            egui::Align2::CENTER_CENTER,
+                            date_str,
+                            egui::FontId::proportional(9.5),
+                            pal.muted,
+                        );
 
                         let badge = if snap.notifications.is_empty() {
                             None
@@ -1272,25 +1280,25 @@ impl AndroidDeskApp {
                             toggle_target = Some(DexOverlay::Notifications);
                         }
 
-                        // Ubuntu-style green battery % pill
+                        // Compact Ubuntu-style green battery % pill (fixed height so it never stretches)
                         if let Some(batt) = snap.telemetry.battery_level {
                             let batt_bg = if batt <= 20 {
                                 pal.err
                             } else {
                                 Color32::from_rgb(34, 168, 72)
                             };
-                            Frame::new()
-                                .fill(batt_bg)
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(7, 3))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{batt}"))
-                                            .size(11.5)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
-                                });
+                            let (batt_r, batt_resp) =
+                                ui.allocate_exact_size(Vec2::new(34.0, 22.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(batt_r, CornerRadius::same(7), batt_bg);
+                            ui.painter().text(
+                                batt_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{batt}%"),
+                                egui::FontId::proportional(10.5),
+                                Color32::WHITE,
+                            );
+                            let _ = batt_resp.on_hover_text(format!("Phone battery: {batt}%"));
                         }
 
                         if dock_tray_icon_btn(
