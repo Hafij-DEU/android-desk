@@ -564,7 +564,7 @@ impl AndroidDeskApp {
 
         // Explicit non-overlapping left and right rects (mathematically cannot collide)
         let right_w = if active_tab.is_some() {
-            596.0_f32.min(inner.width() * 0.58)
+            430.0_f32.min(inner.width() * 0.45)
         } else {
             154.0
         };
@@ -800,7 +800,17 @@ impl AndroidDeskApp {
                             }
                         }
                     }
-                    let formats = [
+                    // Single smart orientation toggle: show Portrait when in Landscape, and Landscape when in Portrait
+                    let is_portrait = tab
+                        .preset_summary
+                        .split('@')
+                        .next()
+                        .and_then(|dims| dims.trim().split_once('x'))
+                        .and_then(|(w, h)| {
+                            Some(w.trim().parse::<u32>().ok()? < h.trim().parse::<u32>().ok()?)
+                        })
+                        .unwrap_or(false);
+                    let (target_lbl, target_fmt) = if is_portrait {
                         (
                             "Landscape",
                             WindowPreset {
@@ -811,18 +821,8 @@ impl AndroidDeskApp {
                                 dpi: 180,
                                 builtin: true,
                             },
-                        ),
-                        (
-                            "Compact",
-                            WindowPreset {
-                                id: "compact".into(),
-                                name: "Compact".into(),
-                                width: 900,
-                                height: 700,
-                                dpi: 200,
-                                builtin: true,
-                            },
-                        ),
+                        )
+                    } else {
                         (
                             "Portrait",
                             WindowPreset {
@@ -833,20 +833,18 @@ impl AndroidDeskApp {
                                 dpi: 220,
                                 builtin: true,
                             },
-                        ),
-                    ];
-                    for (lbl, fmt) in formats {
-                        let is_fmt = tab
-                            .preset_summary
-                            .starts_with(&format!("{}x{}", fmt.width, fmt.height));
-                        if ui
-                            .add(segment_pill(lbl, is_fmt, pal))
-                            .on_hover_text(format!("Switch to {} ({})", fmt.name, fmt.summary()))
-                            .clicked()
-                            && !is_fmt
-                        {
-                            resize_tab = Some((tab.clone(), fmt));
-                        }
+                        )
+                    };
+                    if ui
+                        .add(segment_pill(target_lbl, false, pal))
+                        .on_hover_text(format!(
+                            "Switch to {} ({})",
+                            target_fmt.name,
+                            target_fmt.summary()
+                        ))
+                        .clicked()
+                    {
+                        resize_tab = Some((tab.clone(), target_fmt));
                     }
                 }
             });
