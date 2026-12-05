@@ -2011,8 +2011,11 @@ impl AndroidDeskApp {
                             .corner_radius(CornerRadius::same(24))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.set_width((col_w - 24.0).max(220.0));
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let inner_w = (col_w - 24.0).max(220.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 28.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
 
                                     // Left: Authentic 4-color Google 'G' (real app icon if cached, else vector 4-color G)

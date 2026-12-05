@@ -1,6 +1,6 @@
 [package]
 name = "android-desk"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "Open-source DeX-style Android desktop workspace in Rust using scrcpy 3.x and ADB"
 license = "MIT"
