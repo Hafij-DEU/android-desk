@@ -552,9 +552,22 @@ impl AndroidDeskApp {
         let mut next_overlay: Option<DexOverlay> = None;
         let mut toggle_theme = false;
         let mut new_launch_mode: Option<LaunchMode> = None;
+        let mut hide_tabs = false;
+        let mut close_tab_id: Option<u64> = None;
+        let mut resize_tab: Option<(EmbeddedTabView, WindowPreset)> = None;
+
+        let active_tab = self
+            .active_tab_id
+            .and_then(|id| snap.embedded_tabs.iter().find(|t| t.id == id))
+            .cloned();
+        let phone_asleep = snap.telemetry.screen_awake == Some(false);
 
         // Explicit non-overlapping left and right rects (mathematically cannot collide)
-        let right_w = 154.0;
+        let right_w = if active_tab.is_some() {
+            500.0_f32.min(inner.width() * 0.50)
+        } else {
+            154.0
+        };
         let right_rect = Rect::from_min_max(
             Pos2::new((inner.right() - right_w).max(inner.left()), inner.top()),
             inner.max,
@@ -733,6 +746,109 @@ impl AndroidDeskApp {
                 {
                     toggle_theme = true;
                 }
+
+                // Compact active-app format & screen controls tucked cleanly into the top bar
+                // so the Android app gets full vertical height above the Ubuntu-style bottom taskbar.
+                if let Some(tab) = &active_tab {
+                    ui.add_space(6.0);
+                    let (sep_r, _) =
+                        ui.allocate_exact_size(Vec2::new(2.0, 20.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(sep_r.center().x, sep_r.top()),
+                            Pos2::new(sep_r.center().x, sep_r.bottom()),
+                        ],
+                        pal.glass_stroke,
+                    );
+                    ui.add_space(4.0);
+
+                    if ui
+                        .add(segment_pill("×", false, pal))
+                        .on_hover_text("Close active app")
+                        .clicked()
+                    {
+                        close_tab_id = Some(tab.id);
+                    }
+                    if ui
+                        .add(segment_pill("Desktop", false, pal))
+                        .on_hover_text("Return to desktop (apps stay running in taskbar)")
+                        .clicked()
+                    {
+                        hide_tabs = true;
+                    }
+                    if let Some(dev) = ready_dev {
+                        if ui
+                            .add(segment_pill(
+                                if phone_asleep { "Wake" } else { "Phone Off" },
+                                phone_asleep,
+                                pal,
+                            ))
+                            .on_hover_text(if phone_asleep {
+                                "Wake phone"
+                            } else {
+                                "Turn off physical phone OLED/LCD while Android Desk stays live"
+                            })
+                            .clicked()
+                        {
+                            if phone_asleep {
+                                backend.send(WorkerCommand::WakeDevice {
+                                    serial: dev.serial.clone(),
+                                    keep_phone_screen_off: false,
+                                });
+                            } else {
+                                tab.send_control(EmbeddedControl::SetDisplayPower(false));
+                            }
+                        }
+                    }
+                    let formats = [
+                        (
+                            "Land",
+                            WindowPreset {
+                                id: "desktop_hd".into(),
+                                name: "Landscape HD".into(),
+                                width: 1280,
+                                height: 720,
+                                dpi: 180,
+                                builtin: true,
+                            },
+                        ),
+                        (
+                            "Mid",
+                            WindowPreset {
+                                id: "compact".into(),
+                                name: "Compact".into(),
+                                width: 900,
+                                height: 700,
+                                dpi: 200,
+                                builtin: true,
+                            },
+                        ),
+                        (
+                            "Port",
+                            WindowPreset {
+                                id: "phone".into(),
+                                name: "Phone Portrait".into(),
+                                width: 540,
+                                height: 960,
+                                dpi: 220,
+                                builtin: true,
+                            },
+                        ),
+                    ];
+                    for (lbl, fmt) in formats {
+                        let is_fmt = tab
+                            .preset_summary
+                            .starts_with(&format!("{}x{}", fmt.width, fmt.height));
+                        if ui
+                            .add(segment_pill(lbl, is_fmt, pal))
+                            .on_hover_text(format!("Switch to {} ({})", fmt.name, fmt.summary()))
+                            .clicked()
+                            && !is_fmt
+                        {
+                            resize_tab = Some((tab.clone(), fmt));
+                        }
+                    }
+                }
             });
         });
 
@@ -748,6 +864,21 @@ impl AndroidDeskApp {
             let mut cfg = snap.config.clone();
             cfg.dark_mode = !cfg.dark_mode;
             self.save_config(cfg);
+        }
+        if let Some((tab, new_preset)) = resize_tab {
+            backend.send(WorkerCommand::ResizeEmbeddedTab {
+                id: tab.id,
+                serial: tab.serial,
+                package: tab.package,
+                title: tab.title,
+                preset: new_preset,
+            });
+        }
+        if let Some(id) = close_tab_id {
+            backend.send(WorkerCommand::CloseEmbeddedTab(id));
+        }
+        if hide_tabs {
+            self.active_tab_id = None;
         }
     }
 
@@ -765,14 +896,51 @@ impl AndroidDeskApp {
 
         let mut toggle_target: Option<DexOverlay> = None;
         let mut focus_tab_id: Option<u64> = None;
+        let mut close_tab_id: Option<u64> = None;
+        let mut pop_out_tab: Option<EmbeddedTabView> = None;
+        let mut launch_pinned: Option<(String, String)> = None;
         let mut go_home_desktop = false;
         let current_active_tab = self.active_tab_id;
+        let preset = active_preset(&snap.config);
+
+        // Pinned favorite apps for the centered Ubuntu-style taskbar group
+        let pinned_apps: Vec<&AndroidApp> = if !snap.config.pinned_packages.is_empty() {
+            snap.apps
+                .iter()
+                .filter(|a| snap.config.pinned_packages.contains(&a.package))
+                .take(5)
+                .collect()
+        } else {
+            let defaults = [
+                "com.brave.browser",
+                "com.android.chrome",
+                "com.whatsapp",
+                "com.google.android.youtube",
+                "com.android.settings",
+            ];
+            defaults
+                .iter()
+                .filter_map(|p| snap.apps.iter().find(|a| a.package == *p))
+                .take(4)
+                .collect()
+        };
+
+        // Running embedded tabs that are NOT already represented in pinned_apps
+        let extra_tabs: Vec<&EmbeddedTabView> = snap
+            .embedded_tabs
+            .iter()
+            .filter(|t| {
+                !t.package
+                    .as_deref()
+                    .is_some_and(|p| pinned_apps.iter().any(|a| a.package == p))
+            })
+            .collect();
 
         egui::Area::new(egui::Id::new("dex_floating_dock"))
             .fixed_pos(dock_rect.min)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                // Allocate the exact dock outer rect so child scopes have exact bounds (fixes Area width=0 bug!)
+                // Allocate the exact dock outer rect so child scopes have exact bounds
                 let (outer_rect, _) = ui.allocate_exact_size(dock_rect.size(), Sense::hover());
                 // Paint shadow + glass pill background
                 ui.painter().add(pal.shadow.as_shape(outer_rect, CornerRadius::same(22)));
@@ -785,24 +953,29 @@ impl AndroidDeskApp {
                     egui::StrokeKind::Inside,
                 );
 
-                let inner = outer_rect.shrink2(Vec2::new(12.0, 8.0));
-                let right_w = 346.0_f32.min(inner.width() * 0.52);
-                let right_rect = Rect::from_min_max(
-                    Pos2::new(inner.right() - right_w, inner.top()),
-                    inner.max,
-                );
+                let inner = outer_rect.shrink2(Vec2::new(12.0, 6.0));
+                let left_w = 172.0_f32.min(inner.width() * 0.25);
+                let right_w = 398.0_f32.min(inner.width() * 0.42);
                 let left_rect = Rect::from_min_max(
                     inner.min,
-                    Pos2::new((right_rect.left() - 12.0).max(inner.left()), inner.bottom()),
+                    Pos2::new(inner.left() + left_w, inner.bottom()),
+                );
+                let right_rect = Rect::from_min_max(
+                    Pos2::new((inner.right() - right_w).max(left_rect.right() + 8.0), inner.top()),
+                    inner.max,
+                );
+                let center_zone = Rect::from_min_max(
+                    Pos2::new(left_rect.right() + 8.0, inner.top()),
+                    Pos2::new((right_rect.left() - 8.0).max(left_rect.right() + 8.0), inner.bottom()),
                 );
 
-                // Left section of floating dock (Apps button + Back/Home/Recents + Active Tabs/Windows)
+                // 1. LEFT ZONE (Ubuntu style): App Launcher Grid + Back / Home / Recents
                 ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                     ui.set_clip_rect(left_rect);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let drawer_open = current_overlay == DexOverlay::AppDrawer;
                         let (btn_rect, btn_resp) =
-                            ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
                         let bg = if drawer_open {
                             pal.accent
                         } else if btn_resp.hovered() {
@@ -811,13 +984,13 @@ impl AndroidDeskApp {
                             pal.pill_bg
                         };
                         ui.painter()
-                            .rect_filled(btn_rect, CornerRadius::same(13), bg);
-                        let dot_color = if drawer_open { Color32::WHITE } else { pal.text };
+                            .rect_filled(btn_rect, CornerRadius::same(12), bg);
+                        let dot_color = if drawer_open { Color32::WHITE } else { pal.accent };
                         let c = btn_rect.center();
                         for gx in -1..=1 {
                             for gy in -1..=1 {
                                 ui.painter().circle_filled(
-                                    Pos2::new(c.x + gx as f32 * 6.8, c.y + gy as f32 * 6.8),
+                                    Pos2::new(c.x + gx as f32 * 6.4, c.y + gy as f32 * 6.4),
                                     2.0,
                                     dot_color,
                                 );
@@ -835,7 +1008,7 @@ impl AndroidDeskApp {
                             for (kind, tip, action) in [
                                 (NavGlyph::Back, "Back", DeviceKeyAction::Back),
                                 (NavGlyph::Home, "Home (DeX Desktop)", DeviceKeyAction::Home),
-                                (NavGlyph::Recents, "Switch Tabs / Recents", DeviceKeyAction::Recents),
+                                (NavGlyph::Recents, "Recents Overview", DeviceKeyAction::Recents),
                             ] {
                                 if dock_nav_btn(ui, kind, pal).on_hover_text(tip).clicked() {
                                     match kind {
@@ -850,7 +1023,6 @@ impl AndroidDeskApp {
                                             }
                                         }
                                         NavGlyph::Home => {
-                                            // Samsung DeX Home: return to DeX Desktop (keeping tabs alive in dock)
                                             if current_active_tab.is_some()
                                                 || current_overlay != DexOverlay::None
                                             {
@@ -863,192 +1035,224 @@ impl AndroidDeskApp {
                                             }
                                         }
                                         NavGlyph::Recents => {
-                                            // Android-style Recents Overview showing live preview cards of all open apps
                                             toggle_target = Some(DexOverlay::Recents);
                                         }
                                     }
                                 }
                             }
                         });
+                    });
+                });
 
-                        let (sep_r, _) =
-                            ui.allocate_exact_size(Vec2::new(10.0, 24.0), Sense::hover());
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(sep_r.center().x, sep_r.top() + 2.0),
-                                Pos2::new(sep_r.center().x, sep_r.bottom() - 2.0),
-                            ],
-                            pal.glass_stroke,
-                        );
+                // 2. CENTER ZONE (Ubuntu Dash-to-Panel style): Centered Pinned + Running App Icons
+                let icon_sz = 34.0_f32;
+                let icon_gap = 8.0_f32;
+                let has_right_group = !extra_tabs.is_empty() || !snap.windows.is_empty();
+                let show_div = !pinned_apps.is_empty() && has_right_group;
+                let total_slots =
+                    pinned_apps.len() + extra_tabs.len() + snap.windows.len() + 1; // +1 for '+' button
+                let group_w = (total_slots as f32 * icon_sz
+                    + total_slots.saturating_sub(1) as f32 * icon_gap
+                    + if show_div { 14.0 } else { 0.0 })
+                    .min(center_zone.width());
+                let center_rect = Rect::from_center_size(
+                    Pos2::new(
+                        inner.center().x.clamp(
+                            center_zone.left() + group_w * 0.5,
+                            (center_zone.right() - group_w * 0.5).max(center_zone.left() + group_w * 0.5),
+                        ),
+                        center_zone.center().y,
+                    ),
+                    Vec2::new(group_w, center_zone.height()),
+                );
 
-                        if snap.windows.is_empty() && snap.embedded_tabs.is_empty() {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(if drawer_open {
-                                            "Show Desktop"
-                                        } else {
-                                            "All Apps"
-                                        })
-                                        .size(12.5)
-                                        .color(pal.muted),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                toggle_target = Some(DexOverlay::AppDrawer);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(center_rect), |ui| {
+                    ui.set_clip_rect(center_zone);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = icon_gap;
+
+                        // Pinned favorites (stay in place like Ubuntu pinned taskbar apps)
+                        for app in &pinned_apps {
+                            let existing_tab = snap
+                                .embedded_tabs
+                                .iter()
+                                .find(|t| t.package.as_deref() == Some(app.package.as_str()));
+                            let is_active = existing_tab
+                                .is_some_and(|t| current_active_tab == Some(t.id));
+                            let notif_count = snap
+                                .notifications
+                                .iter()
+                                .filter(|n| n.package == app.package)
+                                .count();
+
+                            let resp = app_group_icon_slot(
+                                icon_textures,
+                                ui,
+                                &app.package,
+                                &app.label,
+                                icon_sz,
+                                is_active,
+                                existing_tab.is_some(),
+                                notif_count,
+                                pal,
+                            )
+                            .on_hover_text(if existing_tab.is_some() {
+                                format!("{} (Running · Right-click or middle-click to close)", app.label)
+                            } else {
+                                format!("Open {}", app.label)
+                            });
+
+                            if resp.clicked() {
+                                if let Some(t) = existing_tab {
+                                    focus_tab_id = Some(t.id);
+                                } else {
+                                    launch_pinned = Some((app.package.clone(), app.label.clone()));
+                                }
                             }
+                            if resp.middle_clicked() {
+                                if let Some(t) = existing_tab {
+                                    close_tab_id = Some(t.id);
+                                }
+                            }
+                            if let Some(t) = existing_tab {
+                                resp.context_menu(|ui| {
+                                    if ui.button("Close App").clicked() {
+                                        close_tab_id = Some(t.id);
+                                        ui.close();
+                                    }
+                                    if t.package.is_some() && ui.button("Pop Out to Window").clicked() {
+                                        pop_out_tab = Some(t.clone());
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+
+                        if show_div {
+                            let (div_r, _) =
+                                ui.allocate_exact_size(Vec2::new(6.0, 22.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(div_r.center().x, div_r.top() + 2.0),
+                                    Pos2::new(div_r.center().x, div_r.bottom() - 2.0),
+                                ],
+                                pal.glass_stroke,
+                            );
+                        }
+
+                        // Running open apps (embedded App Group tabs)
+                        for tab in &extra_tabs {
+                            let is_active = current_active_tab == Some(tab.id);
+                            let pkg = tab.package.as_deref().unwrap_or("desktop");
+                            let notif_count = snap
+                                .notifications
+                                .iter()
+                                .filter(|n| n.package == pkg)
+                                .count();
+
+                            let resp = app_group_icon_slot(
+                                icon_textures,
+                                ui,
+                                pkg,
+                                &tab.title,
+                                icon_sz,
+                                is_active,
+                                true,
+                                notif_count,
+                                pal,
+                            )
+                            .on_hover_text(format!("{} (Right-click or middle-click to close)", tab.title));
+
+                            if resp.clicked() {
+                                focus_tab_id = Some(tab.id);
+                            }
+                            if resp.middle_clicked() {
+                                close_tab_id = Some(tab.id);
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Close App").clicked() {
+                                    close_tab_id = Some(tab.id);
+                                    ui.close();
+                                }
+                                if tab.package.is_some() && ui.button("Pop Out to Window").clicked() {
+                                    pop_out_tab = Some((*tab).clone());
+                                    ui.close();
+                                }
+                            });
+                        }
+
+                        // Running standalone OS windows
+                        for win in &snap.windows {
+                            let short_name = win.title.trim_start_matches("Android Desk · ");
+                            let pkg = match &win.mode {
+                                WindowMode::AppWindow { package, .. } => package.as_str(),
+                                _ => "desktop",
+                            };
+                            let resp = app_group_icon_slot(
+                                icon_textures,
+                                ui,
+                                pkg,
+                                short_name,
+                                icon_sz,
+                                false,
+                                true,
+                                0,
+                                pal,
+                            )
+                            .on_hover_text(format!("{short_name} (Standalone window · Right-click to close)"));
+
+                            if resp.middle_clicked() {
+                                backend.send(WorkerCommand::StopWindow(win.id));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Close Window").clicked() {
+                                    backend.send(WorkerCommand::StopWindow(win.id));
+                                    ui.close();
+                                }
+                            });
+                        }
+
+                        // '+' button to open App Drawer
+                        let (plus_r, plus_resp) =
+                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                        let pbg = if plus_resp.hovered() {
+                            pal.pill_hover
                         } else {
-                            for tab in &snap.embedded_tabs {
-                                let is_cur = current_active_tab == Some(tab.id);
-                                let pill = Frame::new()
-                                    .fill(if is_cur { pal.pill_hover } else { pal.pill_bg })
-                                    .stroke(pal.glass_stroke)
-                                    .corner_radius(CornerRadius::same(12))
-                                    .inner_margin(Margin::symmetric(8, 4))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            draw_app_icon_map(
-                                                icon_textures,
-                                                ui,
-                                                tab.package.as_deref().unwrap_or("desktop"),
-                                                &tab.title,
-                                                22.0,
-                                                6,
-                                            );
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(truncate_str(&tab.title, 13))
-                                                            .size(12.5)
-                                                            .color(pal.text),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                focus_tab_id = Some(tab.id);
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("×")
-                                                            .size(13.0)
-                                                            .color(pal.muted),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .on_hover_text("Close tab")
-                                                .clicked()
-                                            {
-                                                backend
-                                                    .send(WorkerCommand::CloseEmbeddedTab(tab.id));
-                                            }
-                                        });
-                                    });
-                                let r = pill.response.rect;
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(r.left() + 10.0, r.bottom() - 1.5),
-                                        Pos2::new(r.right() - 10.0, r.bottom() - 1.5),
-                                    ],
-                                    Stroke::new(
-                                        if is_cur { 2.8 } else { 1.6 },
-                                        if is_cur { pal.accent } else { pal.muted },
-                                    ),
-                                );
-                            }
-
-                            for win in &snap.windows {
-                                let short_name = win.title.trim_start_matches("Android Desk · ");
-                                let pkg = match &win.mode {
-                                    WindowMode::AppWindow { package, .. } => Some(package.as_str()),
-                                    _ => None,
-                                };
-                                let pill = Frame::new()
-                                    .fill(pal.pill_bg)
-                                    .stroke(pal.glass_stroke)
-                                    .corner_radius(CornerRadius::same(12))
-                                    .inner_margin(Margin::symmetric(8, 4))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            draw_app_icon_map(
-                                                icon_textures,
-                                                ui,
-                                                pkg.unwrap_or("desktop"),
-                                                short_name,
-                                                22.0,
-                                                6,
-                                            );
-                                            ui.label(
-                                                RichText::new(truncate_str(short_name, 13))
-                                                    .size(12.5)
-                                                    .color(pal.text),
-                                            );
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("×")
-                                                            .size(13.0)
-                                                            .color(pal.muted),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .on_hover_text("Close window")
-                                                .clicked()
-                                            {
-                                                backend.send(WorkerCommand::StopWindow(win.id));
-                                            }
-                                        });
-                                    });
-                                let r = pill.response.rect;
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(r.left() + 10.0, r.bottom() - 1.5),
-                                        Pos2::new(r.right() - 10.0, r.bottom() - 1.5),
-                                    ],
-                                    Stroke::new(2.4, pal.ok),
-                                );
-                            }
+                            pal.pill_bg
+                        };
+                        ui.painter()
+                            .rect_filled(plus_r, CornerRadius::same(10), pbg);
+                        ui.painter().text(
+                            plus_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "+",
+                            egui::FontId::proportional(17.0),
+                            pal.text,
+                        );
+                        if plus_resp.on_hover_text("Open another app").clicked() {
+                            toggle_target = Some(DexOverlay::AppDrawer);
                         }
                     });
                 });
 
-                // Right section of floating dock (Wi-Fi, Controls, Bell, Settings, Clock — flush right!)
+                // 3. RIGHT ZONE (Ubuntu System Tray style): Comms + Quick + Battery Pill + Clock + Bell
                 ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
 
                         let now = jiff::ZonedDateTime::now();
-                        let time_str = now.strftime("%H:%M").to_string();
-                        let date_str = now.strftime("%b %d").to_string();
+                        let time_str = now.strftime("%I:%M %p").to_string();
+                        let date_str = now.strftime("%d/%m/%Y").to_string();
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = -1.0;
                             ui.label(
                                 RichText::new(time_str)
-                                    .size(13.5)
+                                    .size(11.5)
                                     .strong()
                                     .color(pal.text),
                             );
-                            ui.label(RichText::new(date_str).size(10.0).color(pal.muted));
+                            ui.label(RichText::new(date_str).size(9.5).color(pal.muted));
                         });
-
-                        ui.add_space(4.0);
-
-                        if dock_tray_icon_btn(
-                            ui,
-                            TrayGlyph::Gear,
-                            current_overlay == DexOverlay::Settings,
-                            None,
-                            pal,
-                        )
-                        .on_hover_text("Settings")
-                        .clicked()
-                        {
-                            toggle_target = Some(DexOverlay::Settings);
-                        }
 
                         let badge = if snap.notifications.is_empty() {
                             None
@@ -1068,6 +1272,40 @@ impl AndroidDeskApp {
                             toggle_target = Some(DexOverlay::Notifications);
                         }
 
+                        // Ubuntu-style green battery % pill
+                        if let Some(batt) = snap.telemetry.battery_level {
+                            let batt_bg = if batt <= 20 {
+                                pal.err
+                            } else {
+                                Color32::from_rgb(34, 168, 72)
+                            };
+                            Frame::new()
+                                .fill(batt_bg)
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(7, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{batt}"))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                        }
+
+                        if dock_tray_icon_btn(
+                            ui,
+                            TrayGlyph::Gear,
+                            current_overlay == DexOverlay::Settings,
+                            None,
+                            pal,
+                        )
+                        .on_hover_text("Settings")
+                        .clicked()
+                        {
+                            toggle_target = Some(DexOverlay::Settings);
+                        }
+
                         if dock_tray_icon_btn(
                             ui,
                             TrayGlyph::Sliders,
@@ -1075,7 +1313,7 @@ impl AndroidDeskApp {
                             None,
                             pal,
                         )
-                        .on_hover_text("Quick Panel (Media & Volume)")
+                        .on_hover_text("Quick Settings & Media")
                         .clicked()
                         {
                             toggle_target = Some(DexOverlay::QuickPanel);
@@ -1133,6 +1371,31 @@ impl AndroidDeskApp {
                 });
             });
 
+        if let Some((pkg, label)) = launch_pinned {
+            if let Some(d) = ready_dev {
+                backend.send(WorkerCommand::LaunchEmbeddedTab {
+                    serial: d.serial.clone(),
+                    package: Some(pkg),
+                    title: label,
+                    preset: preset.clone(),
+                });
+                self.overlay = DexOverlay::None;
+            }
+        }
+        if let Some(id) = close_tab_id {
+            backend.send(WorkerCommand::CloseEmbeddedTab(id));
+        }
+        if let Some(tab) = pop_out_tab {
+            if let Some(pkg) = &tab.package {
+                backend.send(WorkerCommand::LaunchAppWindow {
+                    serial: tab.serial.clone(),
+                    package: pkg.clone(),
+                    app_label: tab.title.clone(),
+                    preset,
+                });
+                backend.send(WorkerCommand::CloseEmbeddedTab(tab.id));
+            }
+        }
         if go_home_desktop {
             self.active_tab_id = None;
             self.overlay = DexOverlay::None;
@@ -1153,16 +1416,9 @@ impl AndroidDeskApp {
         snap: &UiSnapshot,
         pal: &DexPalette,
     ) {
-        let pad_x = 16.0;
-        let bar_h = 56.0;
-        let top_strip_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + pad_x, rect.top() + 4.0),
-            Pos2::new(rect.right() - pad_x, rect.top() + 4.0 + bar_h),
-        );
-        let stage_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + pad_x, top_strip_rect.bottom() + 8.0),
-            Pos2::new(rect.right() - pad_x, rect.bottom() - 8.0),
-        );
+        // Full-height stage: App Group icons now live centered in the Ubuntu-style lower taskbar
+        // and format/screen controls live cleanly in the top header bar!
+        let stage_rect = rect.shrink2(Vec2::new(14.0, 4.0));
 
         let active_tab = self
             .active_tab_id
@@ -1170,366 +1426,9 @@ impl AndroidDeskApp {
             .or_else(|| snap.embedded_tabs.last())
             .cloned();
 
-        let preset = active_preset(&snap.config);
-        let ready_serial = snap
-            .selected_device
-            .as_ref()
-            .filter(|d| d.state.is_ready())
-            .map(|d| d.serial.clone());
         let backend = self.backend.clone();
-        let icon_textures = &self.icon_textures;
-        let mut next_active = self.active_tab_id;
-        let mut open_drawer = false;
-        let mut hide_tabs = false;
-        let mut close_tab_id: Option<u64> = None;
-        let mut pop_out_tab: Option<EmbeddedTabView> = None;
-        let mut resize_tab: Option<(EmbeddedTabView, WindowPreset)> = None;
-        let mut launch_pinned: Option<(String, String)> = None;
 
-        // Build pinned/favorite apps for the left half of the tablet-style App Group pill
-        let pinned_apps: Vec<&AndroidApp> = if !snap.config.pinned_packages.is_empty() {
-            snap.apps
-                .iter()
-                .filter(|a| snap.config.pinned_packages.contains(&a.package))
-                .take(5)
-                .collect()
-        } else {
-            let defaults = [
-                "com.google.android.youtube",
-                "com.android.chrome",
-                "com.brave.browser",
-                "com.whatsapp",
-                "com.android.settings",
-                "com.google.android.googlequicksearchbox",
-            ];
-            defaults
-                .iter()
-                .filter_map(|p| snap.apps.iter().find(|a| a.package == *p))
-                .take(5)
-                .collect()
-        };
-
-        // 1. Tablet-Style Floating Frosted App Group Pill (left/center) + Compact Format Pill (right)
-        let phone_asleep = snap.telemetry.screen_awake == Some(false);
-        let ctrl_w = 396.0_f32.min(top_strip_rect.width() * 0.48);
-        let ctrl_rect = Rect::from_min_max(
-            Pos2::new(top_strip_rect.right() - ctrl_w, top_strip_rect.top() + 8.0),
-            Pos2::new(top_strip_rect.right(), top_strip_rect.bottom() - 8.0),
-        );
-        let pill_zone = Rect::from_min_max(
-            top_strip_rect.min,
-            Pos2::new((ctrl_rect.left() - 12.0).max(top_strip_rect.left()), top_strip_rect.bottom()),
-        );
-
-        let icon_sz = 38.0;
-        let icon_gap = 8.0;
-        let left_cnt = pinned_apps.len();
-        let right_cnt = snap.embedded_tabs.len() + 1; // open tabs + '+' button
-        let divider_w = if left_cnt > 0 { 16.0 } else { 0.0 };
-        let total_icons = left_cnt + right_cnt;
-        let capsule_w = (24.0
-            + total_icons as f32 * icon_sz
-            + total_icons.saturating_sub(1) as f32 * icon_gap
-            + divider_w)
-            .min(pill_zone.width());
-        let capsule_rect = Rect::from_center_size(
-            Pos2::new(
-                (pill_zone.center().x).max(pill_zone.left() + capsule_w * 0.5),
-                pill_zone.center().y,
-            ),
-            Vec2::new(capsule_w, 52.0),
-        );
-
-        // Paint frosted tablet dock capsule
-        let capsule_bg = if pal.dark {
-            Color32::from_rgba_unmultiplied(150, 162, 184, 72)
-        } else {
-            Color32::from_rgba_unmultiplied(180, 186, 198, 175)
-        };
-        let capsule_cr = CornerRadius::same(24);
-        ui.painter().add(pal.shadow.as_shape(capsule_rect, capsule_cr));
-        ui.painter().rect_filled(capsule_rect, capsule_cr, capsule_bg);
-        ui.painter().rect_stroke(
-            capsule_rect,
-            capsule_cr,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
-            egui::StrokeKind::Inside,
-        );
-
-        let cap_inner = capsule_rect.shrink2(Vec2::new(12.0, 6.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(cap_inner), |ui| {
-            ui.set_clip_rect(cap_inner);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = icon_gap;
-
-                // Left group: Pinned / Favorite App Icons with live red notification badge
-                for app in &pinned_apps {
-                    let existing_tab = snap
-                        .embedded_tabs
-                        .iter()
-                        .find(|t| t.package.as_deref() == Some(app.package.as_str()));
-                    let is_active = existing_tab
-                        .is_some_and(|t| active_tab.as_ref().is_some_and(|a| a.id == t.id));
-                    let notif_count = snap
-                        .notifications
-                        .iter()
-                        .filter(|n| n.package == app.package)
-                        .count();
-
-                    let resp = app_group_icon_slot(
-                        icon_textures,
-                        ui,
-                        &app.package,
-                        &app.label,
-                        icon_sz,
-                        is_active,
-                        existing_tab.is_some(),
-                        notif_count,
-                        pal,
-                    )
-                    .on_hover_text(&app.label);
-
-                    if resp.clicked() {
-                        if let Some(t) = existing_tab {
-                            next_active = Some(t.id);
-                        } else {
-                            launch_pinned = Some((app.package.clone(), app.label.clone()));
-                        }
-                    }
-                    if resp.middle_clicked() {
-                        if let Some(t) = existing_tab {
-                            close_tab_id = Some(t.id);
-                        }
-                    }
-                }
-
-                // Vertical divider (just like the tablet dock!)
-                if !pinned_apps.is_empty() {
-                    let (div_r, _) =
-                        ui.allocate_exact_size(Vec2::new(8.0, 30.0), Sense::hover());
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(div_r.center().x, div_r.top() + 2.0),
-                            Pos2::new(div_r.center().x, div_r.bottom() - 2.0),
-                        ],
-                        Stroke::new(
-                            1.5,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 110),
-                        ),
-                    );
-                }
-
-                // Right group: Open Running Apps (real icons, active highlight, right-click Close)
-                for tab in &snap.embedded_tabs {
-                    let is_active = active_tab.as_ref().is_some_and(|a| a.id == tab.id);
-                    let pkg = tab.package.as_deref().unwrap_or("desktop");
-                    let notif_count = snap
-                        .notifications
-                        .iter()
-                        .filter(|n| n.package == pkg)
-                        .count();
-
-                    let resp = app_group_icon_slot(
-                        icon_textures,
-                        ui,
-                        pkg,
-                        &tab.title,
-                        icon_sz,
-                        is_active,
-                        true,
-                        notif_count,
-                        pal,
-                    )
-                    .on_hover_text(format!("{} (Right-click or middle-click to close)", tab.title));
-
-                    if resp.clicked() {
-                        next_active = Some(tab.id);
-                    }
-                    if resp.middle_clicked() {
-                        close_tab_id = Some(tab.id);
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button("Close App").clicked() {
-                            close_tab_id = Some(tab.id);
-                            ui.close();
-                        }
-                        if tab.package.is_some() && ui.button("Pop Out to Window").clicked() {
-                            pop_out_tab = Some(tab.clone());
-                            ui.close();
-                        }
-                    });
-                }
-
-                // '+' button to open App Drawer and add another app to the group
-                let (plus_r, plus_resp) =
-                    ui.allocate_exact_size(Vec2::splat(icon_sz), Sense::click());
-                let pbg = if plus_resp.hovered() {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 85)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 48)
-                };
-                ui.painter()
-                    .rect_filled(plus_r, CornerRadius::same(11), pbg);
-                ui.painter().text(
-                    plus_r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "+",
-                    egui::FontId::proportional(20.0),
-                    if pal.dark { Color32::WHITE } else { Color32::from_rgb(30, 41, 59) },
-                );
-                if plus_resp.on_hover_text("Open another app").clicked() {
-                    open_drawer = true;
-                }
-            });
-        });
-
-        // Right-side compact Format & Window controls pill
-        ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl_rect), |ui| {
-            let cr = CornerRadius::same(16);
-            ui.painter().rect_filled(ctrl_rect, cr, pal.glass_bg);
-            ui.painter()
-                .rect_stroke(ctrl_rect, cr, pal.glass_stroke, egui::StrokeKind::Inside);
-            let ci = ctrl_rect.shrink2(Vec2::new(8.0, 4.0));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(ci), |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if let Some(tab) = &active_tab {
-                        if ui
-                            .add(segment_pill("×", false, pal))
-                            .on_hover_text("Close active app")
-                            .clicked()
-                        {
-                            close_tab_id = Some(tab.id);
-                        }
-                        if ui
-                            .add(segment_pill("Desktop", false, pal))
-                            .on_hover_text("Return to desktop (apps stay running)")
-                            .clicked()
-                        {
-                            hide_tabs = true;
-                        }
-                        if let Some(serial) = &ready_serial {
-                            if ui
-                                .add(segment_pill(
-                                    if phone_asleep { "Wake" } else { "Phone Off" },
-                                    phone_asleep,
-                                    pal,
-                                ))
-                                .on_hover_text(if phone_asleep {
-                                    "Wake phone screen so virtual display resumes"
-                                } else {
-                                    "Turn off physical phone OLED/LCD while keeping Android Desk live"
-                                })
-                                .clicked()
-                            {
-                                if phone_asleep {
-                                    backend.send(WorkerCommand::WakeDevice {
-                                        serial: serial.clone(),
-                                        keep_phone_screen_off: false,
-                                    });
-                                } else {
-                                    tab.send_control(EmbeddedControl::SetDisplayPower(false));
-                                }
-                            }
-                        }
-                        let formats = [
-                            (
-                                "Land",
-                                WindowPreset {
-                                    id: "desktop_hd".into(),
-                                    name: "Landscape HD".into(),
-                                    width: 1280,
-                                    height: 720,
-                                    dpi: 180,
-                                    builtin: true,
-                                },
-                            ),
-                            (
-                                "Mid",
-                                WindowPreset {
-                                    id: "compact".into(),
-                                    name: "Compact".into(),
-                                    width: 900,
-                                    height: 700,
-                                    dpi: 200,
-                                    builtin: true,
-                                },
-                            ),
-                            (
-                                "Port",
-                                WindowPreset {
-                                    id: "phone".into(),
-                                    name: "Phone Portrait".into(),
-                                    width: 540,
-                                    height: 960,
-                                    dpi: 220,
-                                    builtin: true,
-                                },
-                            ),
-                        ];
-                        for (lbl, fmt) in formats {
-                            let is_fmt = tab.preset_summary.starts_with(&format!(
-                                "{}x{}",
-                                fmt.width, fmt.height
-                            ));
-                            if ui
-                                .add(segment_pill(lbl, is_fmt, pal))
-                                .on_hover_text(format!("Switch to {} ({})", fmt.name, fmt.summary()))
-                                .clicked()
-                                && !is_fmt
-                            {
-                                resize_tab = Some((tab.clone(), fmt));
-                            }
-                        }
-                    }
-                });
-            });
-        });
-
-        if let Some((pkg, label)) = launch_pinned {
-            if let Some(serial) = ready_serial {
-                backend.send(WorkerCommand::LaunchEmbeddedTab {
-                    serial,
-                    package: Some(pkg),
-                    title: label,
-                    preset: preset.clone(),
-                });
-            }
-        }
-        if let Some((tab, new_preset)) = resize_tab {
-            backend.send(WorkerCommand::ResizeEmbeddedTab {
-                id: tab.id,
-                serial: tab.serial,
-                package: tab.package,
-                title: tab.title,
-                preset: new_preset,
-            });
-        }
-
-        if let Some(id) = close_tab_id {
-            backend.send(WorkerCommand::CloseEmbeddedTab(id));
-        }
-        if let Some(tab) = pop_out_tab {
-            if let Some(pkg) = &tab.package {
-                backend.send(WorkerCommand::LaunchAppWindow {
-                    serial: tab.serial.clone(),
-                    package: pkg.clone(),
-                    app_label: tab.title.clone(),
-                    preset,
-                });
-                backend.send(WorkerCommand::CloseEmbeddedTab(tab.id));
-            }
-        }
-        if open_drawer {
-            self.overlay = DexOverlay::AppDrawer;
-        } else if hide_tabs {
-            self.active_tab_id = None;
-            return;
-        } else {
-            self.active_tab_id = next_active;
-        }
-
-        // 2. Active Embedded Android Display Stage
+        // Active Embedded Android Display Stage
         let Some(tab) = active_tab else {
             return;
         };
@@ -4954,20 +4853,22 @@ fn app_group_icon_slot(
         );
     }
 
-    // Active highlight ring / running indicator dot underneath
+    // Ubuntu Dash-to-Panel style indicator underneath the icon:
+    // wide blue pill bar when active, compact blue dot when running in background.
     if is_active {
-        ui.painter().rect_stroke(
-            draw_rect.expand(1.5),
-            CornerRadius::same(12),
-            Stroke::new(2.2, pal.accent),
-            egui::StrokeKind::Outside,
+        let bar = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.bottom() + 4.0),
+            Vec2::new(16.0, 3.2),
         );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), pal.accent);
     } else if is_running {
-        ui.painter().circle_filled(
-            Pos2::new(rect.center().x, rect.bottom() + 2.5),
-            2.2,
-            Color32::WHITE,
+        let dot = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.bottom() + 4.0),
+            Vec2::new(6.0, 3.2),
         );
+        ui.painter()
+            .rect_filled(dot, CornerRadius::same(2), pal.accent);
     }
 
     // Red circular notification badge (matching the tablet dock screenshot!)
