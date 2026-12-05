@@ -59,7 +59,15 @@ fn find_adb(override_path: Option<&str>) -> Option<(PathBuf, String)> {
     let bin = if cfg!(windows) { "adb.exe" } else { "adb" };
     if let Some(dir) = exe_dir() {
         candidates.push(dir.join(bin));
+        candidates.push(dir.join("runtime").join(bin));
         candidates.push(dir.join("../lib/android-desk").join(bin));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            candidates.push(local.join("Android/Sdk/platform-tools").join(bin));
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\Android Desk").join(bin));
     }
     if let Some(home) = dirs::home_dir() {
         candidates.push(home.join("Android/Sdk/platform-tools").join(bin));
@@ -116,6 +124,7 @@ fn find_scrcpy(override_path: Option<&str>) -> Option<(PathBuf, Option<PathBuf>,
 
     if let Some(dir) = exe_dir() {
         candidates.push((dir.join(bin), "Bundled (Android Desk)"));
+        candidates.push((dir.join("runtime").join(bin), "Bundled (Android Desk)"));
         candidates.push((dir.join("../lib/android-desk").join(bin), "Bundled (Android Desk)"));
     }
     #[cfg(not(windows))]
