@@ -17,6 +17,16 @@ DeX-style, written in Rust, powered by scrcpy 3.x and ADB.
 
 <img src="docs/screenshots/app-drawer.png" alt="Android Desk app drawer with phone apps" width="900">
 
+<br>
+
+### Promo Video
+
+<a href="https://github.com/Hafij-DEU/android-desk/releases/download/v0.7.3/android-desk-promo.mp4">
+  <img src="docs/screenshots/promo-preview.webp" alt="Android Desk promo video preview" width="720">
+</a>
+
+<sub>▶ <a href="https://github.com/Hafij-DEU/android-desk/releases/download/v0.7.3/android-desk-promo.mp4">Watch full 40s promo video with audio (720p MP4)</a></sub>
+
 </div>
 
 ## Highlights
