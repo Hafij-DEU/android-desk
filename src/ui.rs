@@ -80,6 +80,8 @@ pub struct AndroidDeskApp {
     theme_applied: Option<ThemeKey>,
     /// Glass from Harbor Settings (None = Harbor Settings not here).
     harbor_glass: crate::lumina::Shared,
+    /// A photo wallpaper is shown this frame: desktop text sits on glass.
+    on_photo: bool,
 }
 
 impl AndroidDeskApp {
@@ -135,6 +137,7 @@ impl AndroidDeskApp {
             show_logs: false,
             theme_applied: None,
             harbor_glass: crate::lumina::watch(cc.egui_ctx.clone()),
+            on_photo: false,
         }
     }
 
@@ -574,6 +577,16 @@ impl eframe::App for AndroidDeskApp {
                 let top_h = 52.0;
                 let top_rect =
                     Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), top_h));
+                self.on_photo = self.wallpaper_tex.is_some();
+                if self.on_photo || look.lumina.is_some() {
+                    // A glass header bar keeps the title and pills readable on a photo
+                    // (Lumina: the header is a near-solid bar).
+                    ui.painter().rect_filled(top_rect, CornerRadius::ZERO, pal.glass_bg);
+                    ui.painter().line_segment(
+                        [top_rect.left_bottom(), top_rect.right_bottom()],
+                        pal.glass_stroke,
+                    );
+                }
                 self.render_frameless_header(ui, &ctx, top_rect, &snap, &pal);
 
                 // Desktop workspace region (between header and floating bottom dock)
@@ -1991,21 +2004,55 @@ impl AndroidDeskApp {
                 Pos2::new(col_x, rect.top() + 20.0),
                 Vec2::new(col_w, 92.0),
             );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(clock_rect), |ui| {
-                ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                    ui.label(
-                        RichText::new(now.strftime("%H:%M").to_string())
-                            .size(52.0)
-                            .strong()
-                            .color(pal.text),
-                    );
-                    ui.label(
-                        RichText::new(now.strftime("%A, %B %d").to_string())
-                            .size(14.0)
-                            .color(pal.muted),
-                    );
+            if self.on_photo {
+                // On a photo the clock sits on a glass card like the widgets below it.
+                let p = ui.painter();
+                let time = p.layout_no_wrap(
+                    now.strftime("%H:%M").to_string(),
+                    egui::FontId::proportional(52.0),
+                    pal.text,
+                );
+                let date = p.layout_no_wrap(
+                    now.strftime("%A, %B %d").to_string(),
+                    egui::FontId::proportional(14.0),
+                    pal.muted,
+                );
+                let pad = Vec2::new(18.0, 10.0);
+                let w = time.size().x.max(date.size().x) + pad.x * 2.0;
+                let h = time.size().y + date.size().y + 2.0 + pad.y * 2.0;
+                let card = Rect::from_min_size(
+                    Pos2::new(clock_rect.right() - w, clock_rect.top() - 6.0),
+                    Vec2::new(w, h),
+                );
+                paint_glass_chip(p, card, 18, pal);
+                let right = card.right() - pad.x;
+                p.galley(
+                    Pos2::new(right - time.size().x, card.top() + pad.y),
+                    time.clone(),
+                    pal.text,
+                );
+                p.galley(
+                    Pos2::new(right - date.size().x, card.top() + pad.y + time.size().y + 2.0),
+                    date,
+                    pal.muted,
+                );
+            } else {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(clock_rect), |ui| {
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        ui.label(
+                            RichText::new(now.strftime("%H:%M").to_string())
+                                .size(52.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.label(
+                            RichText::new(now.strftime("%A, %B %d").to_string())
+                                .size(14.0)
+                                .color(pal.muted),
+                        );
+                    });
                 });
-            });
+            }
 
             if snap.config.show_desktop_widgets {
                 let ready_dev = snap.selected_device.as_ref().filter(|d| d.state.is_ready());
@@ -2743,11 +2790,28 @@ impl AndroidDeskApp {
                 } else {
                     pal.text
                 };
-                ui.label(
-                    RichText::new(truncate_str(&app.label, 14))
-                        .size(12.0)
-                        .color(label_color),
-                );
+                if on_desktop && self.on_photo {
+                    // On a photo the name sits on a small glass chip.
+                    let galley = ui.painter().layout_no_wrap(
+                        truncate_str(&app.label, 14),
+                        egui::FontId::proportional(12.0),
+                        pal.text,
+                    );
+                    let size = galley.size() + Vec2::new(14.0, 4.0);
+                    let (chip, _) = ui.allocate_exact_size(size, Sense::hover());
+                    paint_glass_chip(ui.painter(), chip, 255, pal);
+                    ui.painter().galley(
+                        chip.center() - galley.size() / 2.0,
+                        galley,
+                        pal.text,
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(truncate_str(&app.label, 14))
+                            .size(12.0)
+                            .color(label_color),
+                    );
+                }
             });
         });
 
@@ -6424,4 +6488,20 @@ fn test_screenshot(ctx: &egui::Context, overlay: &mut DexOverlay) {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
     ctx.request_repaint_after(Duration::from_millis(100));
+}
+
+/// A small glass surface for text on a photo wallpaper: soft shadow, glass
+/// fill, white rim. `radius` 255 = fully round.
+fn paint_glass_chip(p: &egui::Painter, rect: Rect, radius: u8, pal: &DexPalette) {
+    let r = radius.min((rect.height() / 2.0) as u8);
+    let cr = CornerRadius::same(r);
+    let shadow = Shadow {
+        offset: [0, 4],
+        blur: 12,
+        spread: 0,
+        color: pal.shadow.color.gamma_multiply(0.6),
+    };
+    p.add(shadow.as_shape(rect, cr));
+    p.rect_filled(rect, cr, pal.glass_bg);
+    p.rect_stroke(rect, cr, pal.glass_stroke, egui::StrokeKind::Inside);
 }
