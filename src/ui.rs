@@ -277,6 +277,7 @@ struct UiSnapshot {
 
 struct DexPalette {
     dark: bool,
+    glass: bool,
     glass_bg: Color32,
     glass_card: Color32,
     glass_stroke: Stroke,
@@ -297,57 +298,72 @@ struct DexPalette {
 }
 
 impl DexPalette {
-    fn for_mode(dark: bool) -> Self {
+    fn for_mode(dark: bool, glass: bool, glass_opacity: f32) -> Self {
+        let op = glass_opacity.clamp(0.35, 0.95);
         if dark {
+            let bg_a = if glass { (op * 235.0) as u8 } else { 248 };
+            let card_a = if glass { (op * 195.0) as u8 } else { 244 };
+            let dock_a = if glass { (op * 220.0) as u8 } else { 248 };
+            let stroke_a = if glass { 58 } else { 28 };
             Self {
                 dark: true,
-                glass_bg: Color32::from_rgba_unmultiplied(14, 19, 33, 232),
-                glass_card: Color32::from_rgba_unmultiplied(24, 33, 54, 210),
-                glass_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
-                dock_bg: Color32::from_rgba_unmultiplied(12, 16, 28, 228),
-                dock_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
-                pill_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-                pill_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                win_btn_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                win_btn_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                glass,
+                glass_bg: Color32::from_rgba_unmultiplied(14, 20, 36, bg_a),
+                glass_card: Color32::from_rgba_unmultiplied(24, 34, 58, card_a),
+                glass_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_a)),
+                dock_bg: Color32::from_rgba_unmultiplied(12, 18, 32, dock_a),
+                dock_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_a + 14)),
+                pill_bg: Color32::from_rgba_unmultiplied(255, 255, 255, if glass { 22 } else { 16 }),
+                pill_hover: Color32::from_rgba_unmultiplied(255, 255, 255, if glass { 40 } else { 30 }),
+                win_btn_bg: Color32::from_rgba_unmultiplied(255, 255, 255, if glass { 26 } else { 18 }),
+                win_btn_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 44),
                 win_btn_glyph: Color32::from_rgb(220, 228, 244),
                 accent: Color32::from_rgb(59, 136, 255),
                 text: Color32::from_rgb(244, 247, 255),
-                muted: Color32::from_rgb(148, 164, 196),
+                muted: Color32::from_rgb(158, 174, 206),
                 ok: Color32::from_rgb(52, 211, 153),
                 warn: Color32::from_rgb(251, 191, 36),
                 err: Color32::from_rgb(248, 113, 113),
                 shadow: Shadow {
                     offset: [0, 12],
-                    blur: 32,
+                    blur: if glass { 36 } else { 26 },
                     spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, if glass { 125 } else { 95 }),
                 },
             }
         } else {
+            let bg_a = if glass { (op * 230.0) as u8 } else { 250 };
+            let card_a = if glass { (op * 205.0) as u8 } else { 246 };
+            let dock_a = if glass { (op * 222.0) as u8 } else { 250 };
+            let stroke_col = if glass {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 190)
+            } else {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 24)
+            };
             Self {
                 dark: false,
-                glass_bg: Color32::from_rgba_unmultiplied(252, 253, 255, 240),
-                glass_card: Color32::from_rgba_unmultiplied(243, 247, 253, 240),
-                glass_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 22)),
-                dock_bg: Color32::from_rgba_unmultiplied(250, 252, 255, 238),
-                dock_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 24)),
-                pill_bg: Color32::from_rgba_unmultiplied(15, 23, 42, 13),
-                pill_hover: Color32::from_rgba_unmultiplied(15, 23, 42, 24),
-                win_btn_bg: Color32::from_rgb(230, 232, 236),
+                glass,
+                glass_bg: Color32::from_rgba_unmultiplied(250, 252, 255, bg_a),
+                glass_card: Color32::from_rgba_unmultiplied(244, 248, 255, card_a),
+                glass_stroke: Stroke::new(1.0, stroke_col),
+                dock_bg: Color32::from_rgba_unmultiplied(248, 251, 255, dock_a),
+                dock_stroke: Stroke::new(1.0, stroke_col),
+                pill_bg: Color32::from_rgba_unmultiplied(15, 23, 42, if glass { 16 } else { 13 }),
+                pill_hover: Color32::from_rgba_unmultiplied(15, 23, 42, if glass { 28 } else { 24 }),
+                win_btn_bg: Color32::from_rgba_unmultiplied(230, 234, 242, if glass { 190 } else { 255 }),
                 win_btn_hover: Color32::from_rgb(214, 217, 224),
-                win_btn_glyph: Color32::from_rgb(112, 116, 126),
+                win_btn_glyph: Color32::from_rgb(100, 108, 122),
                 accent: Color32::from_rgb(33, 110, 245),
                 text: Color32::from_rgb(15, 23, 42),
-                muted: Color32::from_rgb(94, 108, 132),
+                muted: Color32::from_rgb(84, 98, 124),
                 ok: Color32::from_rgb(16, 185, 129),
                 warn: Color32::from_rgb(217, 119, 6),
                 err: Color32::from_rgb(220, 38, 38),
                 shadow: Shadow {
                     offset: [0, 10],
-                    blur: 28,
+                    blur: if glass { 32 } else { 24 },
                     spread: 0,
-                    color: Color32::from_rgba_unmultiplied(15, 23, 42, 34),
+                    color: Color32::from_rgba_unmultiplied(15, 23, 42, if glass { 42 } else { 28 }),
                 },
             }
         }
@@ -392,7 +408,11 @@ impl eframe::App for AndroidDeskApp {
         self.drain_pending_icons(&ctx);
         let snap = self.snapshot();
         self.apply_theme_if_needed(&ctx, snap.config.dark_mode);
-        let pal = DexPalette::for_mode(snap.config.dark_mode);
+        let pal = DexPalette::for_mode(
+            snap.config.dark_mode,
+            snap.config.glass_ui,
+            snap.config.glass_opacity,
+        );
 
         // Sync active tab selection when a new embedded tab opens or closes
         if snap.worker_active_tab != self.last_worker_tab_id {
@@ -611,6 +631,7 @@ impl AndroidDeskApp {
         let inner = rect.shrink2(Vec2::new(16.0, 8.0));
         let mut next_overlay: Option<DexOverlay> = None;
         let mut toggle_theme = false;
+        let mut toggle_glass = false;
         let mut new_launch_mode: Option<LaunchMode> = None;
         let mut hide_tabs = false;
         let mut close_tab_id: Option<u64> = None;
@@ -625,9 +646,9 @@ impl AndroidDeskApp {
 
         // Explicit non-overlapping left and right rects (mathematically cannot collide)
         let right_w = if active_tab.is_some() {
-            515.0_f32.min(inner.width() * 0.50)
+            580.0_f32.min(inner.width() * 0.56)
         } else {
-            154.0
+            218.0
         };
         let right_rect = Rect::from_min_max(
             Pos2::new((inner.right() - right_w).max(inner.left()), inner.top()),
@@ -808,6 +829,14 @@ impl AndroidDeskApp {
                     toggle_theme = true;
                 }
 
+                if ui
+                    .add(segment_pill("Glass", snap.config.glass_ui, pal))
+                    .on_hover_text("Toggle Frosted Glass UI (adjust transparency in Settings)")
+                    .clicked()
+                {
+                    toggle_glass = true;
+                }
+
                 // Compact active-app format & screen controls tucked cleanly into the top bar
                 // so the Android app gets full vertical height above the Ubuntu-style bottom taskbar.
                 if let Some(tab) = &active_tab {
@@ -947,6 +976,11 @@ impl AndroidDeskApp {
             cfg.dark_mode = !cfg.dark_mode;
             self.save_config(cfg);
         }
+        if toggle_glass {
+            let mut cfg = snap.config.clone();
+            cfg.glass_ui = !cfg.glass_ui;
+            self.save_config(cfg);
+        }
         if let Some((tab, pop_preset)) = pop_out_tab {
             if let Some(pkg) = tab.package {
                 backend.send(WorkerCommand::LaunchAppWindow {
@@ -1050,6 +1084,18 @@ impl AndroidDeskApp {
                     pal.dock_stroke,
                     egui::StrokeKind::Inside,
                 );
+                if pal.glass {
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(outer_rect.left() + 20.0, outer_rect.top() + 1.0),
+                            Pos2::new(outer_rect.right() - 20.0, outer_rect.top() + 1.0),
+                        ],
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, if pal.dark { 75 } else { 210 }),
+                        ),
+                    );
+                }
 
                 let inner = outer_rect.shrink2(Vec2::new(12.0, 6.0));
                 let left_w = 172.0_f32.min(inner.width() * 0.25);
@@ -3591,6 +3637,7 @@ impl AndroidDeskApp {
             pal,
             |ui| {
                 let mut close = false;
+                let mut toggle_glass_qp = false;
                 egui::Sides::new().show(
                     ui,
                     |ui| {
@@ -3605,8 +3652,20 @@ impl AndroidDeskApp {
                         if ui.small_button("×").clicked() {
                             close = true;
                         }
+                        if ui
+                            .add(segment_pill("Glass UI", snap.config.glass_ui, pal))
+                            .on_hover_text("Toggle Frosted Glass UI")
+                            .clicked()
+                        {
+                            toggle_glass_qp = true;
+                        }
                     },
                 );
+                if toggle_glass_qp {
+                    let mut cfg = snap.config.clone();
+                    cfg.glass_ui = !cfg.glass_ui;
+                    self.save_config(cfg);
+                }
                 if close {
                     self.overlay = DexOverlay::None;
                 }
@@ -4565,6 +4624,53 @@ impl AndroidDeskApp {
                                             }
                                         }
                                     });
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("UI Surface:")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(pal.text),
+                                        );
+                                        if ui
+                                            .add(segment_pill("Frosted Glass", cfg.glass_ui, pal))
+                                            .clicked()
+                                        {
+                                            cfg.glass_ui = true;
+                                            dirty = true;
+                                        }
+                                        if ui
+                                            .add(segment_pill("Solid", !cfg.glass_ui, pal))
+                                            .clicked()
+                                        {
+                                            cfg.glass_ui = false;
+                                            dirty = true;
+                                        }
+                                    });
+                                    if cfg.glass_ui {
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Glass Opacity:")
+                                                    .size(11.5)
+                                                    .color(pal.muted),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut cfg.glass_opacity,
+                                                        0.35..=0.95,
+                                                    )
+                                                    .custom_formatter(|v, _| {
+                                                        format!("{}%", (v * 100.0).round() as i32)
+                                                    }),
+                                                )
+                                                .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        });
+                                    }
                                 });
 
                             ui.add_space(8.0);
@@ -4861,6 +4967,23 @@ fn show_glass_area(
             ui.painter().rect_filled(outer, cr, pal.glass_bg);
             ui.painter()
                 .rect_stroke(outer, cr, pal.glass_stroke, egui::StrokeKind::Inside);
+            if pal.glass {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(outer.left() + radius as f32, outer.top() + 1.0),
+                        Pos2::new(outer.right() - radius as f32, outer.top() + 1.0),
+                    ],
+                    Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            if pal.dark { 72 } else { 215 },
+                        ),
+                    ),
+                );
+            }
             let inner = outer.shrink(pad);
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                 ui.set_clip_rect(inner);

@@ -235,6 +235,10 @@ pub struct PersistedConfig {
     pub wallpaper_preset: String,
     #[serde(default)]
     pub wallpaper_image: Option<String>,
+    #[serde(default = "default_true")]
+    pub glass_ui: bool,
+    #[serde(default = "default_glass_opacity")]
+    pub glass_opacity: f32,
     pub adb_override: Option<String>,
     pub scrcpy_override: Option<String>,
 }
@@ -245,6 +249,10 @@ fn default_true() -> bool {
 
 fn default_wallpaper() -> String {
     "default".to_string()
+}
+
+fn default_glass_opacity() -> f32 {
+    0.68
 }
 
 impl Default for PersistedConfig {
@@ -263,6 +271,8 @@ impl Default for PersistedConfig {
             show_desktop_widgets: true,
             wallpaper_preset: default_wallpaper(),
             wallpaper_image: None,
+            glass_ui: true,
+            glass_opacity: default_glass_opacity(),
             adb_override: None,
             scrcpy_override: None,
         }
