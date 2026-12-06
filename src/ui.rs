@@ -77,7 +77,9 @@ pub struct AndroidDeskApp {
     wallpaper_tex: Option<(String, TextureHandle)>,
     pending_wallpaper_pick: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     show_logs: bool,
-    theme_applied: Option<bool>,
+    theme_applied: Option<ThemeKey>,
+    /// Glass from Harbor Settings (None = Harbor Settings not here).
+    harbor_glass: crate::lumina::Shared,
 }
 
 impl AndroidDeskApp {
@@ -132,15 +134,24 @@ impl AndroidDeskApp {
             pending_wallpaper_pick: std::sync::Arc::new(std::sync::Mutex::new(None)),
             show_logs: false,
             theme_applied: None,
+            harbor_glass: crate::lumina::watch(cc.egui_ctx.clone()),
         }
     }
 
-    fn apply_theme_if_needed(&mut self, ctx: &egui::Context, dark: bool) {
-        if self.theme_applied == Some(dark) {
+    fn apply_theme_if_needed(
+        &mut self,
+        ctx: &egui::Context,
+        dark: bool,
+        lumina: Option<LuminaLook>,
+    ) {
+        let key = (dark, lumina);
+        if self.theme_applied == Some(key) {
             return;
         }
-        self.theme_applied = Some(dark);
-        let mut visuals = if dark {
+        self.theme_applied = Some(key);
+        let mut visuals = if let Some(look) = lumina {
+            lumina_visuals(dark, look)
+        } else if dark {
             let mut v = egui::Visuals::dark();
             v.panel_fill = Color32::from_rgb(7, 11, 20);
             v.window_fill = Color32::from_rgba_unmultiplied(15, 20, 34, 240);
@@ -196,6 +207,28 @@ impl AndroidDeskApp {
 
     fn save_config(&self, cfg: PersistedConfig) {
         self.backend.send(WorkerCommand::UpdateConfig(cfg));
+    }
+
+    fn harbor_now(&self) -> Option<crate::lumina::HarborGlass> {
+        *self.harbor_glass.lock().unwrap()
+    }
+
+    /// The glass the app paints with now (Harbor Settings' or its own).
+    fn glass_look(&self, cfg: &PersistedConfig) -> GlassLook {
+        GlassLook::new(cfg, self.harbor_now())
+    }
+
+    /// The Glass buttons on the top bar and in Quick settings: flip what is
+    /// shown now. While the look follows Harbor Settings, a click here hands
+    /// the glass back to the app (Settings › Glass look switches it back).
+    fn toggled_glass(&self, cfg: &PersistedConfig) -> PersistedConfig {
+        let on = self.glass_look(cfg).on;
+        let mut cfg = cfg.clone();
+        if self.harbor_now().is_some() {
+            cfg.follow_harbor_glass = false;
+        }
+        cfg.glass_ui = !on;
+        cfg
     }
 
     fn toggle_overlay(&mut self, target: DexOverlay) {
@@ -278,6 +311,8 @@ struct UiSnapshot {
 struct DexPalette {
     dark: bool,
     glass: bool,
+    /// Bright 1px top edge on glass panels (off for Lumina Soft).
+    sheen: bool,
     glass_bg: Color32,
     glass_card: Color32,
     glass_stroke: Stroke,
@@ -308,6 +343,7 @@ impl DexPalette {
             Self {
                 dark: true,
                 glass,
+                sheen: glass,
                 glass_bg: Color32::from_rgba_unmultiplied(14, 20, 36, bg_a),
                 glass_card: Color32::from_rgba_unmultiplied(24, 34, 58, card_a),
                 glass_stroke: Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_a)),
@@ -343,6 +379,7 @@ impl DexPalette {
             Self {
                 dark: false,
                 glass,
+                sheen: glass,
                 glass_bg: Color32::from_rgba_unmultiplied(250, 252, 255, bg_a),
                 glass_card: Color32::from_rgba_unmultiplied(244, 248, 255, card_a),
                 glass_stroke: Stroke::new(1.0, stroke_col),
@@ -407,12 +444,14 @@ impl eframe::App for AndroidDeskApp {
         let ctx = ui.ctx().clone();
         self.drain_pending_icons(&ctx);
         let snap = self.snapshot();
-        self.apply_theme_if_needed(&ctx, snap.config.dark_mode);
-        let pal = DexPalette::for_mode(
-            snap.config.dark_mode,
-            snap.config.glass_ui,
-            snap.config.glass_opacity,
-        );
+        let harbor = *self.harbor_glass.lock().unwrap();
+        let look = GlassLook::new(&snap.config, harbor);
+        test_screenshot(&ctx, &mut self.overlay);
+        self.apply_theme_if_needed(&ctx, snap.config.dark_mode, look.lumina);
+        let pal = match look.lumina {
+            Some(l) => DexPalette::lumina(snap.config.dark_mode, l),
+            None => DexPalette::for_mode(snap.config.dark_mode, look.on, look.opacity),
+        };
 
         // Sync active tab selection when a new embedded tab opens or closes
         if snap.worker_active_tab != self.last_worker_tab_id {
@@ -517,6 +556,7 @@ impl eframe::App for AndroidDeskApp {
                     pal.dark,
                     &snap.config.wallpaper_preset,
                     self.wallpaper_tex.as_ref().map(|(_, t)| t),
+                    look.lumina,
                 );
 
                 // Subtle 1px frameless window border
@@ -632,6 +672,7 @@ impl AndroidDeskApp {
         let mut next_overlay: Option<DexOverlay> = None;
         let mut toggle_theme = false;
         let mut toggle_glass = false;
+        let glass_on_now = self.glass_look(&snap.config).on;
         let mut new_launch_mode: Option<LaunchMode> = None;
         let mut hide_tabs = false;
         let mut close_tab_id: Option<u64> = None;
@@ -830,7 +871,7 @@ impl AndroidDeskApp {
                 }
 
                 if ui
-                    .add(segment_pill("Glass", snap.config.glass_ui, pal))
+                    .add(segment_pill("Glass", glass_on_now, pal))
                     .on_hover_text("Toggle Frosted Glass UI (adjust transparency in Settings)")
                     .clicked()
                 {
@@ -977,8 +1018,7 @@ impl AndroidDeskApp {
             self.save_config(cfg);
         }
         if toggle_glass {
-            let mut cfg = snap.config.clone();
-            cfg.glass_ui = !cfg.glass_ui;
+            let cfg = self.toggled_glass(&snap.config);
             self.save_config(cfg);
         }
         if let Some((tab, pop_preset)) = pop_out_tab {
@@ -3638,6 +3678,7 @@ impl AndroidDeskApp {
             |ui| {
                 let mut close = false;
                 let mut toggle_glass_qp = false;
+                let glass_on_now = self.glass_look(&snap.config).on;
                 egui::Sides::new().show(
                     ui,
                     |ui| {
@@ -3653,7 +3694,7 @@ impl AndroidDeskApp {
                             close = true;
                         }
                         if ui
-                            .add(segment_pill("Glass UI", snap.config.glass_ui, pal))
+                            .add(segment_pill("Glass UI", glass_on_now, pal))
                             .on_hover_text("Toggle Frosted Glass UI")
                             .clicked()
                         {
@@ -3662,8 +3703,7 @@ impl AndroidDeskApp {
                     },
                 );
                 if toggle_glass_qp {
-                    let mut cfg = snap.config.clone();
-                    cfg.glass_ui = !cfg.glass_ui;
+                    let cfg = self.toggled_glass(&snap.config);
                     self.save_config(cfg);
                 }
                 if close {
@@ -4516,6 +4556,7 @@ impl AndroidDeskApp {
 
         let mut cfg = snap.config.clone();
         let mut dirty = false;
+        let harbor_now = self.harbor_now();
 
         show_glass_area(
             ctx,
@@ -4625,6 +4666,76 @@ impl AndroidDeskApp {
                                         }
                                     });
                                     ui.add_space(10.0);
+                                    // Glass look: Harbor Settings (Linux, when installed) or this app
+                                    if let Some(h) = harbor_now {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Glass look:")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(pal.text),
+                                            );
+                                            if ui
+                                                .add(segment_pill(
+                                                    "Harbor Settings",
+                                                    cfg.follow_harbor_glass,
+                                                    pal,
+                                                ))
+                                                .on_hover_text("Use the glass set in Harbor Settings › Personalisation › Glass effects")
+                                                .clicked()
+                                            {
+                                                cfg.follow_harbor_glass = true;
+                                                dirty = true;
+                                            }
+                                            if ui
+                                                .add(segment_pill(
+                                                    "This app",
+                                                    !cfg.follow_harbor_glass,
+                                                    pal,
+                                                ))
+                                                .on_hover_text("Choose Frosted Glass or Solid here")
+                                                .clicked()
+                                            {
+                                                cfg.follow_harbor_glass = false;
+                                                dirty = true;
+                                            }
+                                        });
+                                        if cfg.follow_harbor_glass {
+                                            let g = h.glass;
+                                            let what = if !g.on() {
+                                                "Glass off (solid)".to_string()
+                                            } else if g.is_lumina() {
+                                                format!(
+                                                    "Lumina Glass · {} · {}",
+                                                    if g.colourful { "Colourful" } else { "Calm" },
+                                                    if g.effect == crate::lumina::Effect::Soft { "Soft" } else { "Strong" },
+                                                )
+                                            } else {
+                                                format!("Frosted glass · {}% opacity", g.opacity)
+                                            };
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("Now: {what}"))
+                                                        .size(11.5)
+                                                        .color(pal.accent),
+                                                );
+                                                ui.label(
+                                                    RichText::new("Change it in Harbor Settings › Personalisation › Glass effects › Per app › Android Desk.")
+                                                        .size(11.5)
+                                                        .color(pal.muted),
+                                                );
+                                            });
+                                            if ui
+                                                .add(header_action_pill("Open Harbor Settings", false, pal))
+                                                .clicked()
+                                            {
+                                                open_harbor_settings();
+                                            }
+                                        }
+                                        ui.add_space(8.0);
+                                    }
+                                    if harbor_now.is_none() || !cfg.follow_harbor_glass {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new("UI Surface:")
@@ -4670,6 +4781,7 @@ impl AndroidDeskApp {
                                                 dirty = true;
                                             }
                                         });
+                                    }
                                     }
                                 });
 
@@ -4967,7 +5079,7 @@ fn show_glass_area(
             ui.painter().rect_filled(outer, cr, pal.glass_bg);
             ui.painter()
                 .rect_stroke(outer, cr, pal.glass_stroke, egui::StrokeKind::Inside);
-            if pal.glass {
+            if pal.sheen {
                 ui.painter().line_segment(
                     [
                         Pos2::new(outer.left() + radius as f32, outer.top() + 1.0),
@@ -5483,7 +5595,16 @@ fn paint_dex_wallpaper(
     dark: bool,
     preset: &str,
     custom_tex: Option<&TextureHandle>,
+    lumina: Option<LuminaLook>,
 ) {
+    if let Some(look) = lumina {
+        // Lumina Glass needs its coloured backdrop; a picked photo still wins,
+        // under a faint lavender veil so the glass reads the same.
+        if custom_tex.is_none() {
+            paint_lumina_backdrop(painter, rect, dark, look);
+            return;
+        }
+    }
     if let Some(tex) = custom_tex {
         let [tw, th] = tex.size();
         if tw > 0 && th > 0 && rect.width() > 0.0 && rect.height() > 0.0 {
@@ -5500,10 +5621,11 @@ fn paint_dex_wallpaper(
             };
             painter.image(tex.id(), rect, uv, Color32::WHITE);
             // Subtle readability scrim so desktop text & dock stay crisp over bright/busy photos
-            let scrim = if dark {
-                Color32::from_rgba_unmultiplied(6, 10, 20, 72)
-            } else {
-                Color32::from_rgba_unmultiplied(245, 248, 255, 42)
+            let scrim = match (lumina.is_some(), dark) {
+                (true, true) => Color32::from_rgba_unmultiplied(20, 16, 40, 96),
+                (true, false) => Color32::from_rgba_unmultiplied(232, 218, 255, 70),
+                (false, true) => Color32::from_rgba_unmultiplied(6, 10, 20, 72),
+                (false, false) => Color32::from_rgba_unmultiplied(245, 248, 255, 42),
             };
             painter.rect_filled(rect, CornerRadius::ZERO, scrim);
             return;
@@ -5997,4 +6119,309 @@ fn paint_google_g_logo(p: &egui::Painter, c: Pos2, r: f32) {
         [Pos2::new(c.x + 0.5, c.y + 0.4), Pos2::new(c.x + r + 0.6, c.y + 0.4)],
         Stroke::new(w, Color32::from_rgb(66, 133, 244)),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Lumina Glass (Harbor Settings › Personalisation › Glass effects)
+// Spec: ~/Music/apps/glass-theme/PLANNER-SPEC.md, palette v3 "Planner Glass":
+// one violet-indigo hue family, translucent white cards with a white rim and a
+// bright top edge over a lavender → periwinkle backdrop, indigo shadows.
+// ---------------------------------------------------------------------------
+
+/// Lumina options that change how a frame is painted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct LuminaLook {
+    /// Glass effect Soft: flat frosted (no sheen, faint rim, almost no shadow).
+    soft: bool,
+    /// Lumina Colourful's three colours; None = Calm (indigo).
+    colours: Option<[[u8; 3]; 3]>,
+    /// Colourful backdrop tint, percent 20-100.
+    intensity: u8,
+}
+
+/// What `apply_theme_if_needed` last applied.
+type ThemeKey = (bool, Option<LuminaLook>);
+
+/// The glass one frame paints with: Harbor Settings' (when it is on this
+/// computer and the app follows it) or the app's own Frosted Glass setting.
+#[derive(Clone, Copy, Debug)]
+struct GlassLook {
+    on: bool,
+    /// The app's own opacity scale, 0.35-0.95.
+    opacity: f32,
+    lumina: Option<LuminaLook>,
+}
+
+impl GlassLook {
+    fn new(cfg: &PersistedConfig, harbor: Option<crate::lumina::HarborGlass>) -> Self {
+        match harbor {
+            Some(h) if cfg.follow_harbor_glass => {
+                let g = h.glass;
+                // Harbor's 10-100 % onto the app's 35-95 % slider range
+                let mut opacity = 0.35 + (g.opacity.saturating_sub(10) as f32 / 90.0) * 0.60;
+                if g.effect == crate::lumina::Effect::Soft {
+                    opacity = (0.5 + opacity * 0.5).min(0.95);
+                }
+                GlassLook {
+                    on: g.on(),
+                    opacity,
+                    lumina: g.is_lumina().then_some(LuminaLook {
+                        soft: g.effect == crate::lumina::Effect::Soft,
+                        colours: h.colours,
+                        intensity: g.intensity,
+                    }),
+                }
+            }
+            _ => GlassLook {
+                on: cfg.glass_ui,
+                opacity: cfg.glass_opacity,
+                lumina: None,
+            },
+        }
+    }
+}
+
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// Lumina's accent: indigo, or the middle colour of a Colourful set.
+fn lumina_accent(look: LuminaLook) -> Color32 {
+    match look.colours {
+        Some([_, [r, g, b], _]) => Color32::from_rgb(r, g, b),
+        None => Color32::from_rgb(0x63, 0x66, 0xf1),
+    }
+}
+
+fn lumina_visuals(dark: bool, look: LuminaLook) -> egui::Visuals {
+    let accent = lumina_accent(look);
+    let mut v = if dark {
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = Color32::from_rgb(27, 31, 69);
+        v.window_fill = rgba(24, 21, 48, 0.94);
+        v.extreme_bg_color = rgba(255, 255, 255, 0.06);
+        v.faint_bg_color = rgba(255, 255, 255, 0.04);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0xee, 0xed, 0xf9));
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, rgba(255, 255, 255, 0.07));
+        for (w, a) in [
+            (&mut v.widgets.inactive, 0.08),
+            (&mut v.widgets.hovered, 0.14),
+            (&mut v.widgets.open, 0.14),
+        ] {
+            w.bg_fill = rgba(255, 255, 255, a);
+            w.weak_bg_fill = rgba(255, 255, 255, a);
+            w.bg_stroke = Stroke::new(1.0, rgba(255, 255, 255, 0.14));
+            w.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0xd4, 0xd0, 0xff));
+        }
+        v.selection.bg_fill = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            110,
+        );
+        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0xa5, 0xb4, 0xfc));
+        v.hyperlink_color = Color32::from_rgb(0xa5, 0xb4, 0xfc);
+        v
+    } else {
+        let mut v = egui::Visuals::light();
+        v.panel_fill = Color32::from_rgb(220, 224, 255);
+        v.window_fill = rgba(255, 255, 255, 0.94);
+        v.extreme_bg_color = rgba(255, 255, 255, 0.55);
+        v.faint_bg_color = rgba(255, 255, 255, 0.35);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x1e, 0x1b, 0x3a));
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, rgba(99, 102, 241, 0.10));
+        for (w, a) in [
+            (&mut v.widgets.inactive, 0.50),
+            (&mut v.widgets.hovered, 0.80),
+            (&mut v.widgets.open, 0.80),
+        ] {
+            w.bg_fill = rgba(255, 255, 255, a);
+            w.weak_bg_fill = rgba(255, 255, 255, a);
+            w.bg_stroke = Stroke::new(1.0, rgba(255, 255, 255, 0.90));
+            w.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x43, 0x38, 0xca));
+        }
+        v.selection.bg_fill = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            60,
+        );
+        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0x4f, 0x46, 0xe5));
+        v.hyperlink_color = Color32::from_rgb(0x4f, 0x46, 0xe5);
+        v
+    };
+    v.widgets.active.bg_fill = accent;
+    v.widgets.active.weak_bg_fill = accent;
+    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.slider_trailing_fill = true;
+    v.window_stroke = Stroke::new(1.0, if dark { rgba(255, 255, 255, 0.13) } else { rgba(255, 255, 255, 0.85) });
+    v.window_shadow = if dark {
+        Shadow { offset: [0, 12], blur: 28, spread: 0, color: rgba(0, 0, 0, 0.55) }
+    } else {
+        Shadow { offset: [0, 10], blur: 24, spread: 0, color: rgba(76, 61, 180, 0.30) }
+    };
+    v.popup_shadow = v.window_shadow;
+    v
+}
+
+impl DexPalette {
+    fn lumina(dark: bool, look: LuminaLook) -> Self {
+        let soft = look.soft;
+        let accent = lumina_accent(look);
+        if dark {
+            Self {
+                dark: true,
+                glass: true,
+                sheen: !soft,
+                // header / panels: near-solid ink bar; cards: translucent glass
+                glass_bg: rgba(24, 21, 48, if soft { 0.88 } else { 0.80 }),
+                glass_card: rgba(40, 35, 76, if soft { 0.70 } else { 0.55 }),
+                glass_stroke: Stroke::new(1.0, rgba(255, 255, 255, if soft { 0.08 } else { 0.13 })),
+                dock_bg: rgba(30, 26, 62, if soft { 0.86 } else { 0.76 }),
+                dock_stroke: Stroke::new(1.0, rgba(255, 255, 255, if soft { 0.10 } else { 0.16 })),
+                pill_bg: rgba(255, 255, 255, 0.08),
+                pill_hover: rgba(255, 255, 255, 0.14),
+                win_btn_bg: rgba(255, 255, 255, 0.09),
+                win_btn_hover: rgba(255, 255, 255, 0.18),
+                win_btn_glyph: Color32::from_rgb(0xd4, 0xd0, 0xff),
+                accent,
+                text: Color32::from_rgb(0xee, 0xed, 0xf9),
+                muted: Color32::from_rgb(0xaa, 0xa7, 0xc8),
+                ok: Color32::from_rgb(52, 211, 153),
+                warn: Color32::from_rgb(251, 191, 36),
+                err: Color32::from_rgb(248, 113, 113),
+                shadow: Shadow {
+                    offset: [0, 12],
+                    blur: if soft { 10 } else { 28 },
+                    spread: 0,
+                    color: rgba(0, 0, 0, if soft { 0.18 } else { 0.55 }),
+                },
+            }
+        } else {
+            Self {
+                dark: false,
+                glass: true,
+                sheen: !soft,
+                glass_bg: rgba(255, 255, 255, if soft { 0.78 } else { 0.62 }),
+                glass_card: rgba(255, 255, 255, if soft { 0.55 } else { 0.42 }),
+                glass_stroke: Stroke::new(1.0, rgba(255, 255, 255, if soft { 0.55 } else { 0.85 })),
+                dock_bg: rgba(255, 255, 255, if soft { 0.80 } else { 0.68 }),
+                dock_stroke: Stroke::new(1.0, rgba(255, 255, 255, if soft { 0.60 } else { 0.90 })),
+                pill_bg: rgba(255, 255, 255, 0.50),
+                pill_hover: rgba(255, 255, 255, 0.80),
+                win_btn_bg: rgba(255, 255, 255, 0.55),
+                win_btn_hover: rgba(255, 255, 255, 0.90),
+                win_btn_glyph: Color32::from_rgb(0x43, 0x38, 0xca),
+                accent,
+                text: Color32::from_rgb(0x1e, 0x1b, 0x3a),
+                muted: Color32::from_rgb(0x5b, 0x57, 0x78),
+                ok: Color32::from_rgb(16, 185, 129),
+                warn: Color32::from_rgb(217, 119, 6),
+                err: Color32::from_rgb(220, 38, 38),
+                shadow: Shadow {
+                    offset: [0, 10],
+                    blur: if soft { 8 } else { 24 },
+                    spread: 0,
+                    color: rgba(76, 61, 180, if soft { 0.10 } else { 0.30 }),
+                },
+            }
+        }
+    }
+}
+
+/// The Lumina backdrop: lavender → periwinkle → sky (dark: ink violet → navy)
+/// at about 150°; Colourful only tints it faintly with its colours.
+fn paint_lumina_backdrop(painter: &egui::Painter, rect: Rect, dark: bool, look: LuminaLook) {
+    let stops: [[f32; 3]; 3] = match look.colours {
+        Some(cols) => {
+            let k = look.intensity as f32 / 100.0;
+            let (base, amt) = if dark {
+                ([20.0, 16.0, 40.0], [0.09, 0.08, 0.07])
+            } else {
+                ([250.0, 248.0, 255.0], [0.06, 0.045, 0.055])
+            };
+            let mix = |col: [u8; 3], t: f32| {
+                [0, 1, 2].map(|i| base[i] + (col[i] as f32 - base[i]) * t * k)
+            };
+            [mix(cols[0], amt[0]), mix(cols[1], amt[1]), mix(cols[2], amt[2])]
+        }
+        None if dark => [[26.0, 21.0, 51.0], [27.0, 31.0, 69.0], [20.0, 26.0, 58.0]],
+        None => [[232.0, 218.0, 255.0], [220.0, 224.0, 255.0], [203.0, 220.0, 255.0]],
+    };
+    let at = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        let (a, b, u) = if t < 0.5 {
+            (stops[0], stops[1], t * 2.0)
+        } else {
+            (stops[1], stops[2], (t - 0.5) * 2.0)
+        };
+        let m = |i: usize| (a[i] + (b[i] - a[i]) * u).round() as u8;
+        Color32::from_rgb(m(0), m(1), m(2))
+    };
+    // A 150° gradient: the left edge runs ahead of the right edge.
+    let mut mesh = egui::Mesh::default();
+    let rows = 8;
+    let skew = 0.18;
+    for r in 0..=rows {
+        let t = r as f32 / rows as f32;
+        let y = rect.top() + rect.height() * t;
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(Pos2::new(rect.left(), y), at(t - skew));
+        mesh.colored_vertex(Pos2::new(rect.right(), y), at(t + skew));
+        if r > 0 {
+            mesh.add_triangle(base - 2, base - 1, base);
+            mesh.add_triangle(base - 1, base, base + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Open Harbor Settings on Personalisation with the Android Desk glass scope
+/// picked (index 10 of Settings' `GlassScope::ALL`).
+fn open_harbor_settings() {
+    let _ = std::process::Command::new("win11-settings")
+        .env("WIN11_SETTINGS_VIEW", "personalisation")
+        .env("WIN11_SETTINGS_GLASS_SCOPE", "10")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Test hook: `ANDROID_DESK_SCREENSHOT=out.png` saves the window after ~3 s
+/// and quits; `ANDROID_DESK_OVERLAY=settings|quick|none` picks the panel.
+fn test_screenshot(ctx: &egui::Context, overlay: &mut DexOverlay) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let Ok(path) = std::env::var("ANDROID_DESK_SCREENSHOT") else {
+        return;
+    };
+    if STATE.load(Ordering::Relaxed) == 0 {
+        STATE.store(1, Ordering::Relaxed);
+        *overlay = match std::env::var("ANDROID_DESK_OVERLAY").as_deref() {
+            Ok("settings") => DexOverlay::Settings,
+            Ok("quick") => DexOverlay::QuickPanel,
+            Ok("none") => DexOverlay::None,
+            _ => *overlay,
+        };
+    }
+    let t = ctx.input(|i| i.time);
+    if STATE.load(Ordering::Relaxed) == 1 && t > 3.0 {
+        STATE.store(2, Ordering::Relaxed);
+        ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+    }
+    let shot = ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Screenshot { image, .. } => Some(image.clone()),
+            _ => None,
+        })
+    });
+    if let Some(image) = shot {
+        let [w, h] = image.size;
+        let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+        let _ = image::save_buffer(&path, &rgba, w as u32, h as u32, image::ColorType::Rgba8);
+        eprintln!("android-desk: screenshot written to {path}");
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+    ctx.request_repaint_after(Duration::from_millis(100));
 }

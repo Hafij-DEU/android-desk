@@ -4,6 +4,7 @@ mod adb;
 mod config;
 mod embedded;
 mod icons;
+mod lumina;
 mod model;
 mod scrcpy;
 mod tools;
