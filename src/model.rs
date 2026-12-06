@@ -231,12 +231,20 @@ pub struct PersistedConfig {
     pub saved_devices: Vec<SavedDevice>,
     #[serde(default = "default_true")]
     pub show_desktop_widgets: bool,
+    #[serde(default = "default_wallpaper")]
+    pub wallpaper_preset: String,
+    #[serde(default)]
+    pub wallpaper_image: Option<String>,
     pub adb_override: Option<String>,
     pub scrcpy_override: Option<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_wallpaper() -> String {
+    "default".to_string()
 }
 
 impl Default for PersistedConfig {
@@ -253,6 +261,8 @@ impl Default for PersistedConfig {
             launch_mode: LaunchMode::Standalone,
             saved_devices: Vec::new(),
             show_desktop_widgets: true,
+            wallpaper_preset: default_wallpaper(),
+            wallpaper_image: None,
             adb_override: None,
             scrcpy_override: None,
         }

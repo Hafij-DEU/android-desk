@@ -74,6 +74,8 @@ pub struct AndroidDeskApp {
     adb_override_buf: String,
     scrcpy_override_buf: String,
     companion_ip_input: String,
+    wallpaper_tex: Option<(String, TextureHandle)>,
+    pending_wallpaper_pick: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     show_logs: bool,
     theme_applied: Option<bool>,
 }
@@ -126,6 +128,8 @@ impl AndroidDeskApp {
             adb_override_buf: adb_ov,
             scrcpy_override_buf: scrcpy_ov,
             companion_ip_input: String::new(),
+            wallpaper_tex: None,
+            pending_wallpaper_pick: std::sync::Arc::new(std::sync::Mutex::new(None)),
             show_logs: false,
             theme_applied: None,
         }
@@ -438,12 +442,62 @@ impl eframe::App for AndroidDeskApp {
             }
         }
 
+        // Apply any custom wallpaper image selected asynchronously from the OS file picker
+        if let Ok(mut picked) = self.pending_wallpaper_pick.lock() {
+            if let Some(path) = picked.take() {
+                let mut cfg = snap.config.clone();
+                cfg.wallpaper_image = Some(path);
+                self.save_config(cfg);
+            }
+        }
+
+        // Lazy-load or clear cached custom wallpaper texture
+        match snap.config.wallpaper_image.as_deref() {
+            Some(path) => {
+                let need_load = self
+                    .wallpaper_tex
+                    .as_ref()
+                    .is_none_or(|(cached, _)| cached != path);
+                if need_load {
+                    if let Ok(img) = image::open(path) {
+                        // Cap max dimension to 1920px so GPU upload stays snappy
+                        let img = if img.width() > 1920 || img.height() > 1920 {
+                            img.thumbnail(1920, 1920)
+                        } else {
+                            img
+                        };
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let ci = ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            rgba.as_raw(),
+                        );
+                        let tex = ctx.load_texture(
+                            "dex_custom_wallpaper",
+                            ci,
+                            TextureOptions::LINEAR,
+                        );
+                        self.wallpaper_tex = Some((path.to_string(), tex));
+                    }
+                }
+            }
+            None => {
+                self.wallpaper_tex = None;
+            }
+        }
+
         // Full-bleed frameless window canvas
         egui::CentralPanel::default()
             .frame(Frame::new().inner_margin(Margin::ZERO))
             .show(ui, |ui| {
                 let full_rect = ui.available_rect_before_wrap();
-                paint_dex_wallpaper(ui.painter(), full_rect, pal.dark);
+                paint_dex_wallpaper(
+                    ui.painter(),
+                    full_rect,
+                    pal.dark,
+                    &snap.config.wallpaper_preset,
+                    self.wallpaper_tex.as_ref().map(|(_, t)| t),
+                );
 
                 // Subtle 1px frameless window border
                 ui.painter().rect_stroke(
@@ -4437,6 +4491,84 @@ impl AndroidDeskApp {
                         ui.add_space(10.0);
 
                         egui::ScrollArea::vertical().show(ui, |ui| {
+                            // Desktop Background / Wallpaper Picker
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Desktop Background")
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Pick a built-in wallpaper theme or choose any PNG/JPG image from your computer.",
+                                        )
+                                        .size(11.5)
+                                        .color(pal.muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (id, name) in [
+                                            ("default", "DeX Frost"),
+                                            ("ocean", "Ocean"),
+                                            ("sunset", "Sunset"),
+                                            ("aurora", "Aurora"),
+                                            ("minimal", "Minimal"),
+                                        ] {
+                                            let active = cfg.wallpaper_image.is_none()
+                                                && cfg.wallpaper_preset == id;
+                                            if ui.add(segment_pill(name, active, pal)).clicked() {
+                                                cfg.wallpaper_preset = id.to_string();
+                                                cfg.wallpaper_image = None;
+                                                dirty = true;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add(header_action_pill("Choose Image...", true, pal))
+                                            .clicked()
+                                        {
+                                            let slot = std::sync::Arc::clone(
+                                                &self.pending_wallpaper_pick,
+                                            );
+                                            let ctx_clone = ctx.clone();
+                                            std::thread::spawn(move || {
+                                                if let Some(path) = pick_wallpaper_image_dialog() {
+                                                    if let Ok(mut g) = slot.lock() {
+                                                        *g = Some(path);
+                                                    }
+                                                    ctx_clone.request_repaint();
+                                                }
+                                            });
+                                        }
+                                        if let Some(img_path) = cfg.wallpaper_image.clone() {
+                                            let short = std::path::Path::new(&img_path)
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or(&img_path);
+                                            ui.label(
+                                                RichText::new(truncate_str(short, 28))
+                                                    .size(11.5)
+                                                    .color(pal.ok),
+                                            );
+                                            if ui
+                                                .add(header_action_pill("Clear Image", false, pal))
+                                                .clicked()
+                                            {
+                                                cfg.wallpaper_image = None;
+                                                dirty = true;
+                                            }
+                                        }
+                                    });
+                                });
+
+                            ui.add_space(8.0);
+
                             // App Launch Mode Setting (Standalone Windows vs Tabbed In-App)
                             Frame::new()
                                 .fill(pal.glass_card)
@@ -5222,21 +5354,92 @@ fn render_floating_toast(
         });
 }
 
-fn paint_dex_wallpaper(painter: &egui::Painter, rect: Rect, dark: bool) {
+fn paint_dex_wallpaper(
+    painter: &egui::Painter,
+    rect: Rect,
+    dark: bool,
+    preset: &str,
+    custom_tex: Option<&TextureHandle>,
+) {
+    if let Some(tex) = custom_tex {
+        let [tw, th] = tex.size();
+        if tw > 0 && th > 0 && rect.width() > 0.0 && rect.height() > 0.0 {
+            let img_aspect = tw as f32 / th as f32;
+            let rect_aspect = rect.width() / rect.height();
+            let uv = if img_aspect > rect_aspect {
+                let keep = rect_aspect / img_aspect;
+                let pad = (1.0 - keep) * 0.5;
+                Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+            } else {
+                let keep = img_aspect / rect_aspect;
+                let pad = (1.0 - keep) * 0.5;
+                Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+            };
+            painter.image(tex.id(), rect, uv, Color32::WHITE);
+            // Subtle readability scrim so desktop text & dock stay crisp over bright/busy photos
+            let scrim = if dark {
+                Color32::from_rgba_unmultiplied(6, 10, 20, 72)
+            } else {
+                Color32::from_rgba_unmultiplied(245, 248, 255, 42)
+            };
+            painter.rect_filled(rect, CornerRadius::ZERO, scrim);
+            return;
+        }
+    }
+
     let bands = 32;
     let band_h = rect.height() / bands as f32;
-    let (top_c, mid_c, bot_c) = if dark {
-        (
+    let (top_c, mid_c, bot_c) = match (preset, dark) {
+        ("ocean", true) => (
+            [4.0_f32, 24.0, 44.0],
+            [8.0_f32, 54.0, 76.0],
+            [5.0_f32, 18.0, 34.0],
+        ),
+        ("ocean", false) => (
+            [216.0_f32, 243.0, 252.0],
+            [236.0_f32, 250.0, 255.0],
+            [205.0_f32, 236.0, 248.0],
+        ),
+        ("sunset", true) => (
+            [28.0_f32, 14.0, 38.0],
+            [62.0_f32, 24.0, 56.0],
+            [18.0_f32, 12.0, 30.0],
+        ),
+        ("sunset", false) => (
+            [255.0_f32, 234.0, 224.0],
+            [255.0_f32, 244.0, 236.0],
+            [244.0_f32, 226.0, 246.0],
+        ),
+        ("aurora", true) => (
+            [6.0_f32, 24.0, 22.0],
+            [12.0_f32, 48.0, 46.0],
+            [6.0_f32, 16.0, 24.0],
+        ),
+        ("aurora", false) => (
+            [220.0_f32, 248.0, 238.0],
+            [240.0_f32, 253.0, 248.0],
+            [218.0_f32, 242.0, 248.0],
+        ),
+        ("minimal", true) => (
+            [10.0_f32, 12.0, 16.0],
+            [12.0_f32, 14.0, 18.0],
+            [8.0_f32, 10.0, 14.0],
+        ),
+        ("minimal", false) => (
+            [246.0_f32, 248.0, 251.0],
+            [249.0_f32, 250.0, 252.0],
+            [242.0_f32, 245.0, 249.0],
+        ),
+        (_, true) => (
             [7.0_f32, 11.0, 22.0],
             [14.0_f32, 23.0, 46.0],
             [6.0_f32, 9.0, 18.0],
-        )
-    } else {
-        (
+        ),
+        (_, false) => (
             [236.0_f32, 242.0, 252.0],
             [247.0_f32, 250.0, 255.0],
             [230.0_f32, 238.0, 250.0],
-        )
+        ),
     };
 
     for i in 0..bands {
@@ -5253,19 +5456,37 @@ fn paint_dex_wallpaper(painter: &egui::Painter, rect: Rect, dark: bool) {
         painter.rect_filled(r, CornerRadius::ZERO, c);
     }
 
-    // Layered soft One UI 7 mesh glow
-    let orbs = if dark {
-        [
+    if preset == "minimal" {
+        return;
+    }
+
+    // Layered soft mesh glow matching the active wallpaper preset
+    let orbs = match (preset, dark) {
+        ("ocean", _) => [
+            (0.82, 0.22, 0.44, Color32::from_rgba_unmultiplied(6, 182, 212, 28)),
+            (0.76, 0.30, 0.26, Color32::from_rgba_unmultiplied(59, 130, 246, 22)),
+            (0.18, 0.80, 0.38, Color32::from_rgba_unmultiplied(20, 184, 166, 22)),
+        ],
+        ("sunset", _) => [
+            (0.82, 0.22, 0.44, Color32::from_rgba_unmultiplied(249, 115, 22, 28)),
+            (0.76, 0.30, 0.26, Color32::from_rgba_unmultiplied(236, 72, 153, 24)),
+            (0.18, 0.80, 0.38, Color32::from_rgba_unmultiplied(139, 92, 246, 22)),
+        ],
+        ("aurora", _) => [
+            (0.82, 0.22, 0.44, Color32::from_rgba_unmultiplied(16, 185, 129, 28)),
+            (0.76, 0.30, 0.26, Color32::from_rgba_unmultiplied(6, 182, 212, 22)),
+            (0.18, 0.80, 0.38, Color32::from_rgba_unmultiplied(52, 211, 153, 20)),
+        ],
+        (_, true) => [
             (0.82, 0.22, 0.44, Color32::from_rgba_unmultiplied(59, 130, 246, 26)),
             (0.76, 0.30, 0.26, Color32::from_rgba_unmultiplied(99, 102, 241, 22)),
             (0.18, 0.80, 0.38, Color32::from_rgba_unmultiplied(14, 165, 233, 18)),
-        ]
-    } else {
-        [
+        ],
+        (_, false) => [
             (0.82, 0.22, 0.44, Color32::from_rgba_unmultiplied(59, 130, 246, 20)),
             (0.76, 0.30, 0.26, Color32::from_rgba_unmultiplied(129, 140, 248, 16)),
             (0.18, 0.80, 0.38, Color32::from_rgba_unmultiplied(56, 189, 248, 16)),
-        ]
+        ],
     };
     for (fx, fy, fr, col) in orbs {
         painter.circle_filled(
@@ -5273,6 +5494,64 @@ fn paint_dex_wallpaper(painter: &egui::Painter, rect: Rect, dark: bool) {
             rect.height() * fr,
             col,
         );
+    }
+}
+
+fn pick_wallpaper_image_dialog() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Choose Desktop Background",
+                "--file-filter=Images | *.png *.jpg *.jpeg *.PNG *.JPG *.JPEG",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getopenfilename", ".", "*.png *.jpg *.jpeg|Images"])
+            .output()
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Choose Desktop Background'
+$dlg.Filter = 'Images (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }
+"#;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
     }
 }
 
