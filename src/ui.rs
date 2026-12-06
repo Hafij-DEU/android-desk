@@ -2362,6 +2362,9 @@ impl AndroidDeskApp {
                                 }
                                 if ui
                                     .add(segment_pill("System", snap.config.show_system_apps, pal))
+                                    .on_hover_text(
+                                        "Include pre-installed / Google apps (Google, Play Store, YouTube, Settings, etc.)",
+                                    )
                                     .clicked()
                                 {
                                     let mut cfg = snap.config.clone();
