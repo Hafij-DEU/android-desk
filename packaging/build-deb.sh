@@ -6,10 +6,10 @@ VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/'
 TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/android-desk-target}"
 BIN="$TARGET_DIR/release/android-desk"
 
-if [ ! -x "$BIN" ]; then
-  echo "Building release binary..."
-  (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release)
-fi
+# Always build: cargo only recompiles what changed. Reusing an existing
+# binary packaged an old build as 0.9.0 and 0.9.1.
+echo "Building release binary..."
+(cd "$ROOT" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release)
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
