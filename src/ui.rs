@@ -82,6 +82,9 @@ pub struct AndroidDeskApp {
     harbor_glass: crate::lumina::Shared,
     /// A photo wallpaper is shown this frame: desktop text sits on glass.
     on_photo: bool,
+    /// What's new is showing; its changes are tagged NEW when true.
+    whats_new: Option<bool>,
+    whats_new_checked: bool,
 }
 
 impl AndroidDeskApp {
@@ -138,6 +141,8 @@ impl AndroidDeskApp {
             theme_applied: None,
             harbor_glass: crate::lumina::watch(cc.egui_ctx.clone()),
             on_photo: false,
+            whats_new: None,
+            whats_new_checked: false,
         }
     }
 
@@ -449,6 +454,16 @@ impl eframe::App for AndroidDeskApp {
         let snap = self.snapshot();
         let harbor = *self.harbor_glass.lock().unwrap();
         let look = GlassLook::new(&snap.config, harbor);
+        if !self.whats_new_checked {
+            self.whats_new_checked = true;
+            if snap.config.last_seen_version != crate::whatsnew::VERSION {
+                self.whats_new = Some(true);
+                let mut cfg = snap.config.clone();
+                cfg.last_seen_version = crate::whatsnew::VERSION.to_string();
+                cfg.version_seen_at = crate::whatsnew::now();
+                self.save_config(cfg);
+            }
+        }
         test_screenshot(&ctx, &mut self.overlay);
         self.apply_theme_if_needed(&ctx, snap.config.dark_mode, look.lumina);
         let pal = match look.lumina {
@@ -471,7 +486,29 @@ impl eframe::App for AndroidDeskApp {
 
         ctx.request_repaint_after(Duration::from_secs(15));
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.overlay != DexOverlay::None {
+        if let Some(tags) = self.whats_new {
+            let solid = if pal.dark {
+                Color32::from_rgb(18, 25, 43)
+            } else {
+                Color32::from_rgb(248, 250, 255)
+            };
+            let look = crate::whatsnew::Look {
+                frame: Frame::new()
+                    .fill(solid)
+                    .stroke(pal.glass_stroke)
+                    .corner_radius(CornerRadius::same(22))
+                    .inner_margin(Margin::same(20))
+                    .shadow(pal.shadow),
+                text: pal.text,
+                muted: pal.muted,
+                card: pal.glass_card,
+                border: pal.glass_stroke.color,
+                accent: pal.accent,
+            };
+            if crate::whatsnew::show(&ctx, "Android Desk", &look, tags) {
+                self.whats_new = None;
+            }
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.overlay != DexOverlay::None {
             self.overlay = DexOverlay::None;
         }
 
@@ -5031,6 +5068,44 @@ impl AndroidDeskApp {
                                         cfg.custom_presets.retain(|p| p.id != id);
                                         dirty = true;
                                     }
+                                });
+
+                            ui.add_space(8.0);
+
+                            Frame::new()
+                                .fill(pal.glass_card)
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Privacy & About").strong().color(pal.text),
+                                    );
+                                    dirty |= ui
+                                        .checkbox(&mut cfg.count_device, crate::counter::SETTING)
+                                        .changed();
+                                    ui.label(
+                                        RichText::new(crate::counter::SETTING_HINT)
+                                            .size(11.5)
+                                            .color(pal.muted),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Android Desk {}",
+                                                crate::whatsnew::VERSION
+                                            ))
+                                            .color(pal.muted),
+                                        );
+                                        if ui
+                                            .add(header_action_pill("What's new", true, pal))
+                                            .clicked()
+                                        {
+                                            self.whats_new =
+                                                Some(crate::whatsnew::is_new(cfg.version_seen_at));
+                                            self.overlay = DexOverlay::None;
+                                        }
+                                    });
                                 });
 
                             ui.add_space(8.0);

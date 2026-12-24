@@ -2,6 +2,7 @@
 
 mod adb;
 mod config;
+mod counter;
 mod embedded;
 mod icons;
 mod lumina;
@@ -9,6 +10,7 @@ mod model;
 mod scrcpy;
 mod tools;
 mod ui;
+mod whatsnew;
 mod worker;
 
 use anyhow::Result;
@@ -79,6 +81,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    counter::start(
+        "android-desk",
+        env!("CARGO_PKG_VERSION").to_string(),
+        config::config_path().with_file_name("device-count.json"),
+        || load_config().count_device,
+    );
     let backend = BackendHandle::spawn(cfg);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Android Desk")

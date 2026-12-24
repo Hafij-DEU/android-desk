@@ -105,6 +105,10 @@ Settings live in `~/.config/android-desk/config.json`.
 Built on [scrcpy](https://github.com/Genymobile/scrcpy) (Apache 2.0) and
 [egui](https://github.com/emilk/egui). Third-party licences: `packaging/THIRD_PARTY_LICENSES.txt`.
 
+## Privacy
+
+Once a day the app tells the developer that one more device uses it, so the number of users is known. It sends four things: the app's name, its version, the system and a code. The code is a hash of the app, the month and the device's own machine number, so it cannot be turned back into a device and is a different one every month. No name, account, file or address is sent or stored. A new device waits 24 hours before the first time. Turn it off with **Count this device** in **Settings**.
+
 ## License
 
 MIT

@@ -243,6 +243,14 @@ pub struct PersistedConfig {
     /// effects › Android Desk) when Harbor Settings is on this computer.
     #[serde(default = "default_true")]
     pub follow_harbor_glass: bool,
+    /// See counter.rs.
+    #[serde(default = "default_true")]
+    pub count_device: bool,
+    /// The version whose What's new was shown, and when that was (seconds since 1970).
+    #[serde(default)]
+    pub last_seen_version: String,
+    #[serde(default)]
+    pub version_seen_at: u64,
     pub adb_override: Option<String>,
     pub scrcpy_override: Option<String>,
 }
@@ -278,6 +286,9 @@ impl Default for PersistedConfig {
             glass_ui: true,
             glass_opacity: default_glass_opacity(),
             follow_harbor_glass: true,
+            count_device: true,
+            last_seen_version: String::new(),
+            version_seen_at: 0,
             adb_override: None,
             scrcpy_override: None,
         }

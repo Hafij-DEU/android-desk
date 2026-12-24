@@ -1,6 +1,6 @@
 [package]
 name = "android-desk"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2021"
 description = "Open-source DeX-style Android desktop workspace in Rust using scrcpy 3.x and ADB"
 license = "MIT"
@@ -20,6 +20,8 @@ log = "0.4"
 openh264 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

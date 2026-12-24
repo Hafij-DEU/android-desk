@@ -1,0 +1,15 @@
+[
+  {"version": "0.10.0", "date": "2026-12-24", "changes": [
+    ["New", "The app counts how many devices use it: once a day it sends its version, the system and a code that changes every month, no name and no files. Turn it off with Count this device in Settings."],
+    ["New", "What's new: this window opens once after an update. You find it again in Settings."]
+  ]},
+  {"version": "0.9.1", "date": "2026-12-06", "changes": [
+    ["Fixed", "Text on the desktop is readable on photo wallpapers: the title bar, icon names and clock now sit on glass."]
+  ]},
+  {"version": "0.9.0", "date": "2026-12-06", "changes": [
+    ["New", "Lumina Glass look, which follows Harbor Settings on Linux. Switch between that and the app's own glass in Settings."]
+  ]},
+  {"version": "0.8.0", "date": "2026-12-06", "changes": [
+    ["New", "Frosted Glass look with an opacity slider, switched from the top bar, Quick Settings or Settings."]
+  ]}
+]
