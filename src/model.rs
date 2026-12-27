@@ -239,10 +239,11 @@ pub struct PersistedConfig {
     pub glass_ui: bool,
     #[serde(default = "default_glass_opacity")]
     pub glass_opacity: f32,
-    /// Take the glass look from Harbor Settings (Personalisation › Glass
-    /// effects › Android Desk) when Harbor Settings is on this computer.
-    #[serde(default = "default_true")]
-    pub follow_harbor_glass: bool,
+    /// Lumina Glass instead of plain frosted glass.
+    #[serde(default)]
+    pub lumina_ui: bool,
+    #[serde(default)]
+    pub lumina: crate::lumina::Lumina,
     /// See counter.rs.
     #[serde(default = "default_true")]
     pub count_device: bool,
@@ -285,7 +286,8 @@ impl Default for PersistedConfig {
             wallpaper_image: None,
             glass_ui: true,
             glass_opacity: default_glass_opacity(),
-            follow_harbor_glass: true,
+            lumina_ui: false,
+            lumina: Default::default(),
             count_device: true,
             last_seen_version: String::new(),
             version_seen_at: 0,
